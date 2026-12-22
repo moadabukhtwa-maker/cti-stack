@@ -1,0 +1,27 @@
+name: tests
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_PASSWORD: test}
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      rabbitmq:
+        image: rabbitmq:4.3-alpine
+        ports: ["5672:5672"]
+        options: --health-cmd "rabbitmq-diagnostics -q check_port_connectivity" --health-interval 10s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r app/requirements.txt pytest stix2 httpx2 || pip install -r app/requirements.txt pytest stix2
+      - run: python -m pytest -q
+        working-directory: app
+        env:
+          DATABASE_URL: postgresql://postgres:test@localhost/postgres
+          AMQP_URL: amqp://guest:guest@localhost/
+      - run: python scripts/make_env.py /dev/null .env.lite && docker compose --env-file .env.lite -f compose.lite.yml --profile team --profile darkweb config -q

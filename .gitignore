@@ -1,0 +1,10 @@
+.env
+.env.lite
+opencti/
+backups/
+reports/
+*.dump
+__pycache__/
+.pytest_cache/
+start.log
+run.log

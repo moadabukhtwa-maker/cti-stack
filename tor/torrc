@@ -1,0 +1,11 @@
+# OnionTrafficOnly: tor itself refuses clearnet, whatever the collector asks for.
+# IsolateSOCKSAuth: a fresh username per site gives a separate circuit, no control port needed.
+SocksPort 0.0.0.0:9050 OnionTrafficOnly IsolateSOCKSAuth
+SocksPolicy accept 127.0.0.0/8
+SocksPolicy accept 10.0.0.0/8
+SocksPolicy accept 172.16.0.0/12
+SocksPolicy accept 192.168.0.0/16
+SocksPolicy reject *
+ClientOnly 1
+DataDirectory /var/lib/tor
+Log notice stdout

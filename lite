@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 16 GB mode. ./lite up | password | team | backup | restore FILE | darkweb | down | ps | logs [svc] | analyse FILE | breach <args>
+set -euo pipefail
+cd "$(dirname "$0")"
+command -v docker >/dev/null || { echo "Docker not found. Install it first, see README.md. On WSL: start Docker Desktop and turn on WSL integration."; exit 1; }
+command -v python3 >/dev/null || { echo "Python 3 not found. Install it first."; exit 1; }
+if docker compose version >/dev/null 2>&1; then compose=(docker compose)
+elif docker-compose version --short 2>/dev/null | grep -qE '^v?([2-9]|[1-9][0-9])\.'; then compose=(docker-compose)
+else echo "Docker Compose v2 not found. Install the docker-compose-plugin (or docker-compose) package."; exit 1; fi
+if [ "${1:-ps}" != password ] && ! err=$(docker info 2>&1 >/dev/null); then
+  case "$err" in
+    *"permission denied"*) echo "Your user may not use Docker yet. Run: sudo usermod -aG docker \$USER   then log out and back in." ;;
+    *) echo "Docker is not running. Start Docker Desktop, or run: sudo systemctl enable --now docker" ;;
+  esac
+  exit 1
+fi
+[ -f .env.lite ] || python3 scripts/make_env.py /dev/null .env.lite
+python3 scripts/make_env.py /dev/null .env.lite --upgrade
+dc() { "${compose[@]}" --env-file .env.lite -f compose.lite.yml "$@"; }
+cmd="${1:-ps}"; shift || true
+case "$cmd" in
+  up)       dc up -d --build "$@"; echo "Console: http://localhost:8088   login: ./lite password" ;;
+  password) grep -E '^CONSOLE_(USER|PASSWORD)=' .env.lite ;;
+  team)     dc --profile team up -d gateway; echo "Team address: https://$(grep -E "^CTI_HOST=" .env.lite | cut -d= -f2):8443" ;;
+  backup)   mkdir -p backups; f="backups/cti-$(date +%Y%m%d-%H%M).dump"; dc exec -T cti-db pg_dump -U cti -Fc cti > "$f"; echo "Saved $f" ;;
+  restore)  dc stop collector ingester console; dc exec -T cti-db pg_restore -U cti -d cti --clean --if-exists < "$1"; dc up -d ;;
+  darkweb)  dc --profile darkweb up -d --build tor onion-collector ;;
+  down)     dc --profile '*' down "$@" ;;
+  logs)     dc logs -f --tail 100 "$@" ;;
+  breach)   dc run --rm -T breach "$@" ;;
+  analyse)  f="$1"; dc run --rm -T files --save --name "$(basename "$f")" - < "$f" ;;
+  *)        dc "$cmd" "$@" ;;
+esac

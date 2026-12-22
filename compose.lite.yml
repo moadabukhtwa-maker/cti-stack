@@ -1,0 +1,158 @@
+# Lite mode for 16 GB PCs: no OpenCTI or Elasticsearch. Use through ./lite
+name: cti-lite
+x-app: &app
+  build: ./app
+  image: cti-stack/app:1.0
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 512m
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+x-db: &db postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
+x-amqp: &amqp amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq/
+
+services:
+  cti-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    mem_limit: 1g
+    environment: {POSTGRES_USER: cti, POSTGRES_PASSWORD: "${CTI_DB_PASSWORD}", POSTGRES_DB: cti}
+    volumes: ["db:/var/lib/postgresql/data", "./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro"]
+    healthcheck:
+      # Also sets the stored password to the one in .env.lite, once per start. Otherwise a new .env.lite could not open existing data.
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -U cti -h 127.0.0.1 && { [ -f /tmp/synced ] ||
+          { echo "ALTER USER cti PASSWORD :'pw'" | psql -q -U cti -d cti -v ON_ERROR_STOP=1 -v pw="$$POSTGRES_PASSWORD" && touch /tmp/synced; }; }
+      interval: 10s
+      timeout: 10s
+      retries: 12
+  rabbitmq:
+    image: rabbitmq:4.3-alpine
+    hostname: rabbitmq
+    restart: unless-stopped
+    mem_limit: 768m
+    environment: {RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER}", RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS}"}
+    volumes: ["mq:/var/lib/rabbitmq"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          rabbitmq-diagnostics -q check_port_connectivity && { [ -f /tmp/synced ] ||
+          { rabbitmqctl -q change_password "$$RABBITMQ_DEFAULT_USER" "$$RABBITMQ_DEFAULT_PASS" && touch /tmp/synced; }; }
+      interval: 20s
+      timeout: 40s
+      retries: 6
+      start_period: 40s
+  collector:
+    <<: *app
+    command: [python, -m, cti.collector]
+    mem_limit: 1g               # the ATT&CK file is about 55 MB of JSON
+    environment:
+      DATABASE_URL: *db
+      AMQP_URL: *amqp
+      CTI_LITE: "1"
+      NVD_API_KEY: ${NVD_API_KEY:-}
+      ABUSECH_AUTH_KEY: ${ABUSECH_AUTH_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      RANSOMWARE_LIVE_KEY: ${RANSOMWARE_LIVE_KEY:-}
+      HIBP_API_KEY: ${HIBP_API_KEY:-}
+      CIRCL_PDNS_USER: ${CIRCL_PDNS_USER:-}
+      CIRCL_PDNS_PASSWORD: ${CIRCL_PDNS_PASSWORD:-}
+    volumes: ["./config:/config:ro"]
+    depends_on: {cti-db: {condition: service_healthy}, rabbitmq: {condition: service_healthy}}
+  ingester:
+    <<: *app
+    command: [python, -m, cti.ingester]
+    environment:
+      DATABASE_URL: *db
+      AMQP_URL: *amqp
+      CTI_LITE: "1"
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      ALERT_SMTP_HOST: ${ALERT_SMTP_HOST:-}
+      ALERT_SMTP_PORT: ${ALERT_SMTP_PORT:-587}
+      ALERT_SMTP_USER: ${ALERT_SMTP_USER:-}
+      ALERT_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-}
+      ALERT_SMTP_FROM: ${ALERT_SMTP_FROM:-}
+      ALERT_SMTP_TO: ${ALERT_SMTP_TO:-}
+    volumes: ["./config:/config:ro", "spool:/spool"]
+    depends_on: {cti-db: {condition: service_healthy}, rabbitmq: {condition: service_healthy}}
+  console:
+    <<: *app
+    command: [uvicorn, cti.console:app, --host, 0.0.0.0, --port, "8000", --no-access-log, --proxy-headers, --forwarded-allow-ips, "*"]
+    mem_limit: 1g               # room for unpacking zip files on the Files page
+    environment:
+      DATABASE_URL: *db
+      CTI_LITE: "1"
+      CONSOLE_USER: "${CONSOLE_USER}"
+      CONSOLE_PASSWORD: "${CONSOLE_PASSWORD}"
+      # Only used to show which keys are set, and for lookups an analyst starts
+      OTX_API_KEY: ${OTX_API_KEY:-}
+      ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      GREYNOISE_API_KEY: ${GREYNOISE_API_KEY:-}
+      VT_API_KEY: ${VT_API_KEY:-}
+      NVD_API_KEY: ${NVD_API_KEY:+set}
+      ABUSECH_AUTH_KEY: ${ABUSECH_AUTH_KEY:+set}
+      RANSOMWARE_LIVE_KEY: ${RANSOMWARE_LIVE_KEY:+set}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:+set}
+      HIBP_API_KEY: ${HIBP_API_KEY:+set}
+      CIRCL_PDNS_USER: ${CIRCL_PDNS_USER:+set}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_MODEL: ${AI_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OLLAMA_URL: ${OLLAMA_URL:-}
+    volumes: ["./config:/config:ro"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:${CONSOLE_PORT}:8000"]
+    depends_on: {cti-db: {condition: service_healthy}}
+  gateway:                      # HTTPS for the team, only with the `team` profile
+    image: caddy:2-alpine
+    profiles: [team]
+    restart: unless-stopped
+    mem_limit: 128m
+    environment: {CTI_HOST: "${CTI_HOST:-localhost}"}
+    ports: ["${TEAM_PORT:-8443}:8443"]
+    volumes: ["./config/Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    depends_on: [console]
+  breach:
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, -m, cti.breach]
+    environment: {DATABASE_URL: *db, HIBP_API_KEY: "${HIBP_API_KEY:-}"}
+    volumes: ["./config:/config:ro"]
+    depends_on: {cti-db: {condition: service_healthy}}
+  files:                        # one-shot: ./lite analyse FILE, or analyse-file.bat
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, -m, cti.files]
+    environment: {DATABASE_URL: *db}
+    volumes: ["./config:/config:ro"]
+    depends_on: {cti-db: {condition: service_healthy}}
+  tor:
+    build: ./tor
+    image: cti-stack/tor:1.0
+    profiles: [darkweb]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/var/lib/tor:uid=100,mode=0700"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    networks: [darknet, tor_egress]
+  onion-collector:
+    <<: *app
+    profiles: [darkweb]
+    command: [python, -m, cti.darkweb]
+    volumes: ["./config:/config:ro", "spool:/spool", "onion_state:/state"]
+    networks: [darknet]
+    pids_limit: 100
+    depends_on: {tor: {condition: service_healthy}}
+
+networks: {darknet: {internal: true}, tor_egress: {}}
+volumes: {db: , mq: , caddy: , spool: , onion_state: }

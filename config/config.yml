@@ -1,0 +1,51 @@
+# Domains you own or are authorised in writing to monitor.
+# The breach module discards every record outside them.
+assets: []                      # easier: add domains in the app under Settings
+#  - domain: example.com
+#    authorization: "company domain, approved by the IT manager"
+
+watchlist:                      # matched on dark web pages only; the app has its own watchlist for news and ransomware
+  - {term: "example.com", label: "Primary domain", severity: 80}
+  - {term: "Example Corp", label: "Company name", severity: 60}
+
+connectors:                     # each one is independent; flip `enabled`. Licences are listed on the Sources page.
+  kev:         {enabled: true,  interval: 21600}
+  nvd:         {enabled: true,  interval: 7200, lookback_hours: 24, min_cvss: 7.0}
+  stack_cves:  {enabled: true,  interval: 604800}  # full CVE history for the products in Settings
+  epss:        {enabled: true,  interval: 86400}
+  exploits:    {enabled: true,  interval: 86400}
+  sigma:       {enabled: true,  interval: 604800}
+  mitre:       {enabled: true,  interval: 604800}
+  ipsum:       {enabled: true,  interval: 43200, min_lists: 5}
+  phishing_db: {enabled: true,  interval: 3600, max: 20000}
+  lookalikes:  {enabled: true,  interval: 86400}   # typos of the domains in Settings
+  crtsh:       {enabled: true,  interval: 21600}   # new certificates for the domains in Settings
+  ransomware:  {enabled: true,  interval: 3600}    # needs RANSOMWARE_LIVE_KEY (free)
+  threatfox:   {enabled: false, interval: 21600, days: 3}   # needs ABUSECH_AUTH_KEY; companies may need a paid plan
+  github_code: {enabled: false, interval: 43200}   # needs GITHUB_TOKEN
+  hibp:        {enabled: false, interval: 86400}   # needs HIBP_API_KEY and a verified domain
+  circl_pdns:  {enabled: false, interval: 86400}   # needs CIRCL_PDNS_USER / _PASSWORD
+  openphish:   {enabled: false, interval: 43200}   # not allowed for business use without written consent
+  rss:
+    enabled: true
+    interval: 1800
+    feeds:
+      - https://www.cisa.gov/cybersecurity-advisories/all.xml
+      - https://www.bleepingcomputer.com/feed/
+      - https://feeds.feedburner.com/TheHackersNews
+      - https://krebsonsecurity.com/feed/
+      - https://securelist.com/feed/
+      - https://isc.sans.edu/rssfeed_full.xml
+      - https://blog.talosintelligence.com/rss/
+
+darkweb:
+  interval: 21600
+  delay_seconds: 10
+  max_bytes: 1000000
+  # Explicit allowlist. Links are never followed, so you decide every page fetched.
+  pages: []
+  #  - http://<56-char-v3-address>.onion/
+
+retention_days: {exposures: 180, alerts: 90, seen: 365, stix: 365, audit: 365}
+notify: {min_severity: 60}
+brief: {enabled: true, hour: 6}   # daily brief to Slack, Discord or email at this hour, UTC

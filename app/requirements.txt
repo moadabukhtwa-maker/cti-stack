@@ -1,0 +1,9 @@
+pycti==7.261215.0
+httpx[socks]>=0.28,<1
+aio-pika>=10,<11
+psycopg[binary,pool]>=3.2,<4
+PyYAML>=6,<7
+feedparser>=6,<7
+beautifulsoup4>=4.12,<5
+fastapi>=0.115,<1
+uvicorn>=0.30,<1

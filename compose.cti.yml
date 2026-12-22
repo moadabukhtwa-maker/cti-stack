@@ -1,0 +1,139 @@
+# Overlay on the official OpenCTI compose file. Paths are relative to ./opencti (see ./ctl).
+x-app: &app
+  build: ../app
+  image: cti-stack/app:1.0
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+services:
+  # ---- Hardening and version pins for upstream services ----
+  opencti:
+    image: opencti/platform:${OPENCTI_VERSION}
+    ports: !override ["127.0.0.1:${OPENCTI_PORT}:8080"]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=${OPENCTI_NODE_MEMORY_MB}
+      XTM__XTM_ONE_URL: ${XTM_ONE_URL:-}      # set to http://xtm-one:4000 with the xtm-one profile
+  worker:
+    image: opencti/worker:${OPENCTI_VERSION}
+    deploy: {replicas: "${OPENCTI_WORKERS}"}
+  minio: {ports: !reset []}
+  connector-export-file-stix: {image: "opencti/connector-export-file-stix:${OPENCTI_VERSION}"}
+  connector-export-file-csv: {image: "opencti/connector-export-file-csv:${OPENCTI_VERSION}"}
+  connector-export-file-txt: {image: "opencti/connector-export-file-txt:${OPENCTI_VERSION}"}
+  connector-import-file-stix: {image: "opencti/connector-import-file-stix:${OPENCTI_VERSION}"}
+  connector-import-document: {image: "opencti/connector-import-document:${OPENCTI_VERSION}"}
+  connector-import-file-yara: {image: "opencti/connector-import-file-yara:${OPENCTI_VERSION}"}
+  connector-analysis: {image: "opencti/connector-import-document:${OPENCTI_VERSION}"}
+  connector-import-external-reference: {image: "opencti/connector-import-external-reference:${OPENCTI_VERSION}"}
+  connector-opencti: {image: "opencti/connector-opencti:${OPENCTI_VERSION}"}
+  connector-mitre: {image: "opencti/connector-mitre:${OPENCTI_VERSION}"}
+
+  # Off by default: the composer mounts the Docker socket (root on the host) and XTM One is an optional AI add-on.
+  xtm-composer: {profiles: [composer]}
+  rsa-key-generator: {profiles: [composer]}
+  xtm-one: {profiles: [xtm-one]}
+  xtm-one-worker: {profiles: [xtm-one]}
+  pgsql-xtm-one: {profiles: [xtm-one]}
+
+  # ---- CTI modules ----
+  cti-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment: {POSTGRES_USER: cti, POSTGRES_PASSWORD: "${CTI_DB_PASSWORD}", POSTGRES_DB: cti}
+    volumes:
+      - cti_db:/var/lib/postgresql/data
+      - ../sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck: {test: [CMD, pg_isready, -U, cti, -h, 127.0.0.1], interval: 10s, timeout: 5s, retries: 10}
+
+  collector:
+    <<: *app
+    command: [python, -m, cti.collector]
+    environment:
+      DATABASE_URL: postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
+      AMQP_URL: amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq/
+      NVD_API_KEY: ${NVD_API_KEY:-}
+      ABUSECH_AUTH_KEY: ${ABUSECH_AUTH_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CIRCL_PDNS_USER: ${CIRCL_PDNS_USER:-}
+      CIRCL_PDNS_PASSWORD: ${CIRCL_PDNS_PASSWORD:-}
+    volumes: ["../config:/config:ro"]
+    depends_on: {cti-db: {condition: service_healthy}, rabbitmq: {condition: service_healthy}}
+
+  ingester:
+    <<: *app
+    command: [python, -m, cti.ingester]
+    environment:
+      DATABASE_URL: postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
+      AMQP_URL: amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq/
+      OPENCTI_URL: http://opencti:8080
+      OPENCTI_TOKEN: ${CTI_OPENCTI_TOKEN:-${OPENCTI_ADMIN_TOKEN}}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      ALERT_SMTP_HOST: ${ALERT_SMTP_HOST:-}
+      ALERT_SMTP_PORT: ${ALERT_SMTP_PORT:-587}
+      ALERT_SMTP_USER: ${ALERT_SMTP_USER:-}
+      ALERT_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-}
+      ALERT_SMTP_FROM: ${ALERT_SMTP_FROM:-}
+      ALERT_SMTP_TO: ${ALERT_SMTP_TO:-}
+    volumes: ["../config:/config:ro", "cti_spool:/spool"]
+    depends_on:
+      cti-db: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+      opencti: {condition: service_healthy}
+
+  console:
+    <<: *app
+    command: [uvicorn, cti.console:app, --host, 0.0.0.0, --port, "8000", --no-access-log]
+    volumes: ["../config:/config:ro"]
+    environment:
+      DATABASE_URL: postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
+      CONSOLE_USER: ${CONSOLE_USER}
+      CONSOLE_PASSWORD: ${CONSOLE_PASSWORD}
+    ports: ["127.0.0.1:${CONSOLE_PORT}:8000"]
+    depends_on: {cti-db: {condition: service_healthy}}
+
+  breach:                       # one-shot: ./ctl breach ...
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, -m, cti.breach]
+    environment:
+      DATABASE_URL: postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
+      HIBP_API_KEY: ${HIBP_API_KEY:-}
+    volumes: ["../config:/config:ro"]
+    depends_on: {cti-db: {condition: service_healthy}}
+
+  # ---- Dark web zone (profile: darkweb) ----
+  tor:
+    build: ../tor
+    image: cti-stack/tor:1.0
+    profiles: [darkweb]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/var/lib/tor:uid=100,mode=0700"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [darknet, tor_egress]
+
+  onion-collector:              # reaches tor and nothing else; results leave through the spool volume
+    <<: *app
+    profiles: [darkweb]
+    command: [python, -m, cti.darkweb]
+    volumes: ["../config:/config:ro", "cti_spool:/spool", "cti_onion_state:/state"]
+    networks: [darknet]
+    mem_limit: 512m
+    pids_limit: 100
+    depends_on: {tor: {condition: service_healthy}}
+
+networks:
+  darknet: {internal: true}
+  tor_egress: {}
+
+volumes:
+  cti_db:
+  cti_spool:
+  cti_onion_state:
