@@ -217,6 +217,53 @@ def test_login_roles_and_audit(web):
         assert r.status_code == 429 and signin(t).status_code == 200                                     # one account under attack does not block the others
 
 
+def test_guessing_cannot_lock_out_the_owner_or_the_team(web):
+    from cti import auth
+    with web() as t, As(t) as thief, As(t) as new_pc:
+        assert signin(t).status_code == 200                                                              # this browser is now known for "analyst"
+        got = [signin(thief, pw=f"guess{i}").status_code for i in range(12)]
+        assert got == [401] * 8 + [429] * 4 and "Try again in 5 minutes" in signin(thief, pw="x").json()["detail"]
+        assert signin(new_pc).status_code == 429 and signin(t).status_code == 200                        # unknown browsers wait, the owner's does not
+        assert signin(t, "sara").status_code == 401                                                      # the device cookie counts for one account only
+    auth.FAILS.clear()
+    with web() as t:
+        got = [signin(t, f"user{i}", "Winter2026!!").status_code for i in range(33)]                     # one password against many names
+        assert got == [401] * 30 + [429] * 3
+
+
+def test_parallel_guesses_are_all_counted():
+    from cti import auth
+    async def go():
+        s = await Store.open(); await s.migrate(); auth.FAILS.clear()
+        os.environ.setdefault("CONSOLE_USER", "analyst"); os.environ.setdefault("CONSOLE_PASSWORD", "pw")
+        await auth.bootstrap(s)
+        r = await asyncio.gather(*(auth.login(s, "analyst", f"g{i}", "10.0.0.9") for i in range(40)), return_exceptions=True)
+        await s.close(); auth.FAILS.clear()
+        return [x.status_code for x in r]
+    r = asyncio.run(go())
+    assert r.count(401) == 8 and r.count(429) == 32
+
+
+def test_old_password_hashes_still_work_and_are_upgraded(web):
+    import base64, hashlib
+    with web() as t:
+        old = base64.b64encode(b"s" * 16 + hashlib.scrypt(b"pw", salt=b"s" * 16, n=2 ** 14, r=8, p=1, dklen=32)).decode()
+        sql("UPDATE users SET pw=%s WHERE username='analyst'", (old,))
+        assert signin(t, pw="no").status_code == 401 and signin(t).status_code == 200
+        assert sql("SELECT pw FROM users WHERE username='analyst'")[0][0].startswith("5$") and signin(t).status_code == 200
+
+
+def test_upgrade_runs_once_and_does_not_touch_tables_in_use(web):
+    async def go():
+        s = await Store.open(); await s.migrate()
+        with psycopg.connect(os.environ["DATABASE_URL"]) as busy:                                        # another part of the app is reading
+            busy.execute("SELECT count(*) FROM alerts, stix_objects")
+            await asyncio.wait_for(s.migrate(), 3)
+        await s.close()
+    asyncio.run(go())
+    with web(): pass
+
+
 def test_env_password_reapplied_only_when_changed(web, monkeypatch):
     with web() as t:
         signin(t); assert t.post("/api/password", json={"old": "pw", "new": "my own password"}).status_code == 200
@@ -342,7 +389,7 @@ def test_settings_validation(web):
     with web() as t:
         signin(t); post = lambda p, **b: t.post("/api/settings/" + p, json=b).status_code
         assert post("asset", domain="acme.com.ly", authorization="x") == 400 and post("asset", domain="not a domain", authorization="company domain") == 400
-        assert post("asset", domain="acme.com.ly", authorization="company domain") == 200 and sql("SELECT count(*) FROM run_requests")[0][0] == 4
+        assert post("asset", domain="acme.com.ly", authorization="company domain") == 200 and sql("SELECT count(*) FROM run_requests")[0][0] == 6
         assert post("stack", lines="nonsense") == 400 and post("stack", lines="vendor,product\nMicrosoft, Exchange Server, 2019") == 200
         assert post("watch", kind="country", term="Libya") == 400 and post("watch", kind="country", term="LY") == 200
         assert t.post("/api/sources/run", json={"id": "kev"}).status_code == 200 and t.post("/api/sources/run", json={"id": "nvd"}).status_code == 400
@@ -430,3 +477,147 @@ def test_files_page(web):
         with As(t) as v:
             t.post("/api/settings/user", json={"username": "sara", "password": "long enough 123", "role": "viewer"}); signin(v, "sara", "long enough 123")
             assert v.get("/api/exposure.csv").status_code == 403 and v.post("/api/files", content=b"{}\nx").status_code == 403 and v.get("/api/files").status_code == 200
+
+
+def test_own_websites_in_shodan_and_leakix(web, monkeypatch):
+    from cti.connectors import leakix, surface
+    monkeypatch.setenv("SHODAN_API_KEY", "sekret"); monkeypatch.setenv("LEAKIX_API_KEY", "k2")
+    asked, deny = [], []
+    def h(r):
+        asked.append(str(r.url)); host, path = r.url.host, r.url.path
+        if host == "internetdb.shodan.io":
+            return httpx.Response(200, json={"ip": "8.8.8.8", "ports": [443, 3389], "vulns": ["CVE-2020-0001"], "hostnames": [], "cpes": [], "tags": []})
+        if host == "api.shodan.io":
+            if deny: return httpx.Response(403)
+            return httpx.Response(200, json={"subdomains": ["vpn", "*.x"]} if "/dns/" in path else {"ports": [22], "data": [{"port": 22, "product": "OpenSSH", "version": "8"}]})
+        assert r.headers["api-key"] == "k2"
+        leak = {"event_source": "GitConfigHttpPlugin", "ip": "8.8.8.8", "port": "443", "summary": "password=topsecret", "leak": {"severity": "high"}, "time": "2026-12-01T00:00:00Z"}
+        return httpx.Response(200, json={"Services": None, "Leaks": [{**leak, "host": "www.acme.test"}, {**leak, "host": "other.tld"}]})
+    async def dns(host, gate): return {"acme.test": "8.8.8.8", "vpn.acme.test": "8.8.8.8", "www.acme.test": "10.0.0.1"}.get(host)
+    async def go():
+        s = await Store.open(); await s.migrate()
+        f = lambda: Fetcher(0, 0, httpx.AsyncClient(transport=httpx.MockTransport(h))); ctx = {"store": s, "domains": ["acme.test"]}
+        assert await surface.sync({}, ctx, dns, f()) == 4 and await surface.sync({}, ctx, dns, f()) == 4 and await leakix.sync({}, ctx, f()) == 1
+        deny.append(1)
+        with pytest.raises(RuntimeError) as e: await surface.sync({}, ctx, dns, f())
+        assert "sekret" not in str(e.value) and "403" in str(e.value)
+        rows = await s.q("SELECT * FROM surface"); await s.close(); return rows
+    rows = asyncio.run(go())
+    assert len(rows) == 5 and "topsecret" not in repr(rows) and not any("other.tld" in repr(r) or "10.0.0.1" in repr(r) for r in rows)
+    assert any("Remote Desktop" in r["what"] and r["severity"] == 65 for r in rows) and all("acme.test" in u or "8.8.8.8" in u for u in asked)
+    with web() as t:
+        signin(t); t.post("/api/settings/asset", json={"domain": "acme.test", "authorization": "company domain"})
+        assert t.get("/api/exposure").json()["surface"][0]["source"] == "leakix"
+        raw = b"\n".join(b"m.txt:1: c.txt:2: https://acme.test/in:20%02d:12%02d" % (i, i) for i in range(20))
+        r = t.post("/api/files", content=b'{"name":"x.txt","save":true,"staff":"2001 2002, 2003"}\n' + raw).json()
+        assert len(r["ours"]) == 20 and r["saved"] == 20 and sum(o["staff"] for o in r["ours"]) == 3 and r["findings"] and "1205" not in json.dumps(r["findings"])
+        d = t.get("/api/exposure").json(); assert d["domains"][0]["domain"] == "acme.test" and d["accounts"][0]["account"].endswith("***")
+        assert "1205" not in json.dumps(sql("SELECT row_to_json(e) FROM exposures e")) + json.dumps(sql("SELECT summary FROM file_reports"))
+
+
+def test_cert_flow_from_leak_to_report(web, monkeypatch):
+    from datetime import date
+    with web() as t:
+        signin(t); post = lambda p, **b: t.post("/api/" + p, json=b)
+        rows = "Name\tArabic\tSector\tDomains\tContact\tEmail\tPhone\tImportance\nPortal Ministry\tوزارة\tGovernment\tportal.test\tAli\tali@portal.test\t1\tcritical\nUni One\tجامعة\tEducation\tuni1.test www.uni1b.test\nBad\t\t\tgov.ly\nThief\t\t\tuni1.test"
+        r = post("orgs/import", text=rows).json(); assert r["added"] == 2 and len(r["problems"]) == 2 and "gov.ly" in r["problems"][0] and "Uni One" in r["problems"][1]
+        post("orgs/import", text="uni one,,Education,,Sara,sara@uni1.test"); o = {x["name"]: x for x in t.get("/api/orgs").json()["rows"]}
+        assert len(o) == 2 and o["Uni One"]["domains"] == ["uni1.test", "uni1b.test"] and o["Uni One"]["email"] and o["Portal Ministry"]["importance"] == 3
+        line = lambda i, u, p: f"m.txt:{i}: c{i % 4}.txt:9: https://portal.test/login:{u}:{p}"
+        L = [line(i, f"p{i}x@uni1.test", f"Zq{i}!longer") for i in range(10)] + [line(i, 2050000 + i, 7000 + i) for i in range(10)] + [line(i, f"z{i}@uni2.test", "Decryption failed.") for i in range(5)] + [line(1, "admin", "Secr3t!Word")]
+        send = lambda L, name: t.post("/api/files", content=json.dumps({"name": name, "save": True}).encode() + b"\n" + "\n".join(L).encode()).json()
+        r = send(L, "a.txt"); s = {x["name"]: x for x in r["split"]}
+        assert s["Portal Ministry"]["accounts"] == 26 and s["Uni One"]["accounts"] == 10 and r["split"][0]["name"] == "Portal Ministry" and ["uni2.test", 5] in r["unregistered"]
+        assert send(L, "a.txt")["split"][0]["notice"] == s["Portal Ministry"]["notice"] and len(t.get("/api/notices").json()) == 2                    # same file, same drafts
+        i = s["Portal Ministry"]["notice"]; n = t.get(f"/api/notice?id={i}").json(); en, ar = n["text"]["en"], n["text"]["ar"]
+        assert "Accounts: 26" in en and "10 accounts use a number of six digits" in en and "عدد الحسابات: 26" in ar and n["accounts"][0]["account"] == "admin" and "2050001" not in en + ar
+        everything = json.dumps(sql("SELECT row_to_json(a) FROM notice_accounts a")) + json.dumps(n) + t.get(f"/api/notice.csv?id={i}").text
+        assert "Secr3t" not in everything and "7003" not in everything and "longer" not in everything and "admin" in everything
+        assert post("notice", id=i, status="sent").status_code == 400                                                                            # nobody to sign it yet
+        post("team", name="Test CERT", name_ar="فريق", email="cert@cert.test"); assert "Test CERT found" in t.get(f"/api/notice?id={i}").json()["text"]["en"]
+        assert post("notice", id=i, text_en="My own words").status_code == 200 and post("notice", id=i, status="fixed").status_code == 400 and post("notice", id=i, status="sent").status_code == 200
+        n = t.get(f"/api/notice?id={i}").json(); assert n["text"]["en"] == "My own words" and (date.fromisoformat(n["due"]) - date.today()).days == 3 and post("notice", id=i, text_en="x").status_code == 400
+        r2 = send(L[:20] + [line(2, "newone@uni1.test", "Gh7!kkkkk")], "b.txt"); s2 = {x["name"]: x for x in r2["split"]}
+        assert s2["Portal Ministry"]["new"] == 1 and s2["Uni One"]["new"] == 1                                                                   # only what was not reported yet
+        post("notice", id=i, status="fixed", note="done"); s3 = {x["name"]: x for x in send(L[:12], "c.txt")["split"]}
+        assert s3["Portal Ministry"]["back"] == 12 and "again after an earlier fix: 12" in t.get(f"/api/notice?id={s3['Portal Ministry']['notice']}").json()["text"]["en"]
+        u = s["Uni One"]["notice"]; post("notice", id=u, status="sent"); post("notice", id=u, due="2026-01-01")
+        async def late():
+            from cti.cert import overdue
+            st = await Store.open(); a, b = await overdue(st), await overdue(st); await st.close(); return a, b
+        assert asyncio.run(late()) == (1, 0) and t.get("/api/notices?state=late").json()[0]["late"]
+        rep = t.get("/api/report").json(); assert rep["notices"] == 2 and rep["accounts"] == 36 and rep["fixed"] == 1 and rep["pins"] == 10 and rep["late"][0]["name"] == "Uni One" and t.get("/api/report?month=x").status_code == 400
+        assert t.get("/api/orgs/find?q=https://www.uni1.test/a").json()[0]["org"]["name"] == "Uni One" and t.get("/api/orgs/find?q=x@nobody.test").json()[0]["org"] is None
+        sql("INSERT INTO surface(source,domain,host,ip,port,what,severity,cves) VALUES ('shodan','uni1.test','vpn.uni1.test','8.8.8.8',443,'x',85,'{CVE-2020-0001}')")
+        assert t.get("/api/orgs/find?q=cve-2020-0001").json()[0]["org"]["name"] == "Uni One" and any(x["exploited"] for x in t.get("/api/orgs").json()["rows"])
+        with As(t) as v:
+            post("settings/user", username="sara", password="long enough 123", role="viewer"); signin(v, "sara", "long enough 123")
+            assert v.get(f"/api/notice?id={i}").status_code == 403 == v.get(f"/api/notice.csv?id={i}").status_code and v.post("/api/org", json={"name": "x"}).status_code == 403 and v.get("/api/report").status_code == 200
+
+
+def test_two_step_sign_in(web):
+    import time
+    from cti import auth
+    assert auth.totp_code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1) == "287082"                                                                     # RFC 6238 test value
+    with web() as t:
+        signin(t); s = t.post("/api/two-step", json={"start": True}).json()["secret"]; now = int(time.time() // 30)
+        assert t.post("/api/two-step", json={"code": "000000"}).status_code == 400 and not t.get("/api/me").json()["two_step"]
+        assert t.post("/api/two-step", json={"code": auth.totp_code(s, now - 1)}).status_code == 200 and t.get("/api/me").json()["two_step"]
+        inn = lambda c, pw="pw": t.post("/api/login", json={"user": "analyst", "password": pw, "code": c})
+        for _ in range(12): r = signin(t); assert r.status_code == 401 and "authenticator" in r.json()["detail"]                                 # asking for the code is not a wrong attempt
+        assert "authenticator" not in inn("", "bad").json()["detail"] and inn(auth.totp_code(s, now - 1)).status_code == 401                     # used codes are refused
+        c = auth.totp_code(s, int(time.time() // 30)); assert inn(c).status_code == 200 and inn(c).status_code == 401
+        for _ in range(9): r = inn("123456")
+        assert r.status_code == 429
+        assert s not in json.dumps(t.get("/api/settings").json(), default=str)
+
+
+def test_hacked_server_flow():
+    from cti import console
+    from fastapi.testclient import TestClient
+    from tests.test_hostcheck import pack, story
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as c:
+        c.execute("INSERT INTO stix_objects(id,type,name,data,event_date) VALUES ('indicator--1','indicator','6.6.6.6','{\"confidence\":90,\"x_cti_kind\":\"ipv4\"}',current_date)")
+    with TestClient(console.app, base_url="http://desk", headers={"origin": "http://desk"}) as t:
+        assert t.post("/api/login", json={"user": "analyst", "password": "pw"}).status_code == 200
+        assert t.get("/api/check/script?os=linux").text.startswith("#!/bin/sh") and b"\r\n" in t.get("/api/check/script?os=windows").content
+        org = t.post("/api/org", json={"name": "Uni One", "name_ar": "الجامعة", "domains": "uni-one.example", "sector": "Education"}).json()["id"]
+        send = lambda body, **m: t.post("/api/checks", content=json.dumps({"name": "x.tar.gz", **m}).encode() + b"\n" + body)
+        raw = pack(story()).getvalue()
+        i = send(raw, org=str(org)).json()["id"]
+        d = t.get(f"/api/check?id={i}").json()
+        assert d["verdict"] == "broken" and d["org"] == "Uni One" and "الجامعة" in d["text"]["ar"] and any(f["key"] == "knownip" for f in d["findings"]) and not d["same"]
+        j = send(raw).json()["id"]
+        assert t.get(f"/api/check?id={j}").json()["same"][0]["id"] == i                      # the same attacker on two servers
+        assert send(b"").status_code == 400 and send(b"\x1f\x8bbroken").status_code == 400 and send(b"PK\x03\x04bad").status_code == 400 and send(b"hello\n" * 9).status_code == 400
+        assert send(raw[:len(raw) // 2]).status_code == 400 and send(raw, org="999").status_code == 400
+        assert t.post("/api/check", json={"id": i, "text_en": "Edited"}).status_code == 200 and t.post("/api/check", json={"id": i, "status": "reported"}).status_code == 200
+        d = t.get(f"/api/check?id={i}").json(); assert d["text"]["en"] == "Edited" and d["status"] == "reported"
+        case = t.post("/api/check", json={"id": i, "case": True}).json()["case"]
+        assert "What most likely happened" in t.get(f"/api/case?id={case}").json()["summary"]
+        assert len(t.get("/api/checks").json()) == 2 and t.post("/api/check", json={"id": j, "remove": True}).status_code == 200 and len(t.get("/api/checks").json()) == 1
+        with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as c:
+            c.execute("INSERT INTO surface(source,domain,host,ip,port,what,severity,cves) VALUES ('shodan','uni-one.example','www.uni-one.example','5.6.7.8',443,'x',90,'{CVE-2026-1111}')")
+        w = t.get("/api/warning?cve=cve-2026-1111").json()
+        assert [o["name"] for o in w["orgs"]] == ["Uni One"] and "CVE-2026-1111" in w["text"]["ar"] and t.get("/api/warning?cve=x").status_code == 400
+        t.post("/api/settings/user", json={"username": "view", "password": "long-enough-password", "role": "viewer"})
+    with TestClient(console.app, base_url="http://desk", headers={"origin": "http://desk"}) as t:
+        assert t.post("/api/login", json={"user": "view", "password": "long-enough-password"}).status_code == 200
+        assert t.get("/api/checks").status_code == 200 and t.get(f"/api/check?id={i}").status_code == 403 and t.get("/api/check/script?os=linux").status_code == 403 and send_viewer(t) == 403
+
+
+def send_viewer(t):
+    return t.post("/api/checks", content=b'{"name":"x"}\nhello').status_code
+
+
+def test_phishing_email_page():
+    from cti import console
+    from fastapi.testclient import TestClient
+    from tests.test_mailcheck import make
+    with TestClient(console.app, base_url="http://desk", headers={"origin": "http://desk"}) as t:
+        assert t.post("/api/mail", content=make()).status_code == 401
+        assert t.post("/api/login", json={"user": "analyst", "password": "pw"}).status_code == 200
+        t.post("/api/org", json={"name": "Bank One", "domains": "bank-one.example"})
+        r = t.post("/api/mail", content=make("Bank One <a@bank-0ne.example>")).json()
+        assert r["verdict"] == "bad" and r["imitates"] == ["Bank One"] and "TLP:GREEN" in r["text"]["en"]
+        assert t.post("/api/mail", content=b"hello").status_code == 400 and t.post("/api/mail", content=make(files=[("a.bin", b"x" * 3_000_000)])).status_code == 200

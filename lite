@@ -23,7 +23,7 @@ case "$cmd" in
   password) grep -E '^CONSOLE_(USER|PASSWORD)=' .env.lite ;;
   team)     dc --profile team up -d gateway; echo "Team address: https://$(grep -E "^CTI_HOST=" .env.lite | cut -d= -f2):8443" ;;
   backup)   mkdir -p backups; f="backups/cti-$(date +%Y%m%d-%H%M).dump"; dc exec -T cti-db pg_dump -U cti -Fc cti > "$f"; echo "Saved $f" ;;
-  restore)  dc stop collector ingester console; dc exec -T cti-db pg_restore -U cti -d cti --clean --if-exists < "$1"; dc up -d ;;
+  restore)  dc stop collector ingester console; dc exec -T cti-db psql -qU cti -d cti -c "DELETE FROM settings WHERE key='schema'"; dc exec -T cti-db pg_restore -U cti -d cti --clean --if-exists < "$1"; dc up -d ;;
   darkweb)  dc --profile darkweb up -d --build tor onion-collector ;;
   down)     dc --profile '*' down "$@" ;;
   logs)     dc logs -f --tail 100 "$@" ;;

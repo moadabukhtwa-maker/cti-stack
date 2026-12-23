@@ -15,6 +15,9 @@ from .connectors import SOURCES
 from .enrich import PROVIDERS, available, enrich
 from .extract import iocs
 from .files import Analyser, report, unzip
+from .cert import api as cert_api
+from .incidents import api as incidents_api
+from .mailcheck import api as mail_api
 from .feeds import COLLECTIONS, feeds, taxii
 from .intel import brief, brief_text, match_stack
 
@@ -37,6 +40,9 @@ async def life(app):
 app = FastAPI(lifespan=life, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(feeds)
 app.include_router(taxii)
+app.include_router(cert_api)
+app.include_router(incidents_api)
+app.include_router(mail_api)
 
 
 @app.middleware("http")
@@ -45,9 +51,9 @@ async def guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if not origin or urlsplit(origin).netloc != request.headers.get("host"):
             return JSONResponse({"detail": "cross-origin request refused"}, 403)
-        big = request.url.path == "/api/files"
-        if int(request.headers.get("content-length") or 0) > (2_100_000_000 if big else 2_000_000):
-            return JSONResponse({"detail": "That file is over 2 GB. Use analyse-file.bat for it." if big else "That is too large. The limit is 2 MB."}, 413)
+        big = request.url.path in ("/api/files", "/api/checks")
+        if int(request.headers.get("content-length") or 0) > (2_100_000_000 if big else 41_000_000 if request.url.path == "/api/mail" else 2_000_000):
+            return JSONResponse({"detail": "That file is over 2 GB. " + ("Use analyse-file.bat for it." if request.url.path == "/api/files" else "Send the web logs separately, or fewer days.") if big else f"That is too large. The limit is {40 if request.url.path == '/api/mail' else 2} MB."}, 413)
     r = await call_next(request)
     r.headers.update(HEADERS)
     if request.url.path.startswith("/api"):
@@ -79,9 +85,12 @@ def cfg():
 @app.post("/api/login")
 async def login(request: Request, b: dict = Body()):
     # Surrounding spaces from copy and paste are ignored.
-    token = await auth.login(S["db"], str(b.get("user", "")).strip().lower(), str(b.get("password", "")).strip(), request.client.host if request.client else "")
+    token, device = await auth.login(S["db"], str(b.get("user", "")).strip().lower(), str(b.get("password", "")).strip(),
+                                     request.client.host if request.client else "", request.cookies.get("cti_device", ""), str(b.get("code", "")))
     r = JSONResponse({"ok": True})
-    r.set_cookie("cti", token, max_age=auth.TTL, httponly=True, samesite="strict", secure=request.headers.get("x-forwarded-proto") == "https")
+    safe = {"httponly": True, "samesite": "strict", "secure": request.headers.get("x-forwarded-proto") == "https"}
+    r.set_cookie("cti", token, max_age=auth.TTL, **safe)
+    r.set_cookie("cti_device", device, max_age=auth.DEVICE_TTL, path="/api/login", **safe)
     return r
 
 
@@ -96,12 +105,39 @@ async def logout(request: Request):
 @app.post("/api/password")
 async def password(request: Request, b: dict = Body(), u=Depends(viewer)):
     db, new = S["db"], str(b.get("new", "")).strip()
-    if not auth.check_pw(str(b.get("old", "")).strip(), (await db.q("SELECT pw FROM users WHERE id=%s", (u["id"],)))[0]["pw"]):
+    auth.attempt({("change", u["id"]): auth.PER_ACCOUNT})
+    if not await auth.slow(auth.check_pw, str(b.get("old", "")).strip(), (await db.q("SELECT pw FROM users WHERE id=%s", (u["id"],)))[0]["pw"]):
         raise HTTPException(400, "The current password is wrong.")
+    auth.FAILS.pop(("change", u["id"]), None)
     auth.valid_new(u["username"], new)
-    await db.q("UPDATE users SET pw=%s WHERE id=%s", (auth.hash_pw(new), u["id"]))
+    await db.q("UPDATE users SET pw=%s WHERE id=%s", (await auth.slow(auth.hash_pw, new), u["id"]))
     await db.q("DELETE FROM sessions WHERE user_id=%s AND hash<>%s", (u["id"], auth.digest(request.cookies.get("cti", ""))))
     await db.audit(u["username"], "changed own password")
+    return {"ok": True}
+
+
+@app.post("/api/two-step")
+async def two_step(request: Request, b: dict = Body(), u=Depends(viewer)):
+    """start: returns a new secret. code: proves the app works and turns it on. off: needs a current code."""
+    db = S["db"]
+    r = (await db.q("SELECT totp,totp_new,totp_last FROM users WHERE id=%s", (u["id"],)))[0]
+    if b.get("start"):
+        if r["totp"]:
+            raise HTTPException(400, "It is already on.")
+        new = auth.new_totp()
+        await db.q("UPDATE users SET totp_new=%s WHERE id=%s", (new, u["id"]))
+        return {"secret": new, "link": f"otpauth://totp/CTI%20desk:{u['username']}?secret={new}&issuer=CTI%20desk"}
+    auth.attempt({("change", u["id"]): auth.PER_ACCOUNT})
+    step = auth.totp_step(r["totp"] if b.get("off") else r["totp_new"], str(b.get("code", "")), r["totp_last"])
+    if not step:
+        raise HTTPException(400, "That code is not right. Check that the clock on your phone and on the server are correct.")
+    auth.FAILS.pop(("change", u["id"]), None)
+    if b.get("off"):
+        await db.q("UPDATE users SET totp=NULL,totp_new=NULL WHERE id=%s", (u["id"],))
+    else:
+        await db.q("UPDATE users SET totp=totp_new,totp_new=NULL,totp_last=%s WHERE id=%s", (step, u["id"]))
+        await db.q("DELETE FROM sessions WHERE user_id=%s AND hash<>%s", (u["id"], auth.digest(request.cookies.get("cti", ""))))
+    await db.audit(u["username"], "turned two-step sign-in " + ("off" if b.get("off") else "on"))
     return {"ok": True}
 
 
@@ -114,7 +150,7 @@ async def healthz():
 @app.get("/api/me")
 async def me(u=Depends(viewer)):
     n = await S["db"].q("SELECT count(*) n FROM alerts WHERE acked_at IS NULL")
-    return {"user": u["username"], "role": u["role"], "lite": LITE, "alerts": n[0]["n"], "ai": ai.status(), "version": VERSION}
+    return {"user": u["username"], "role": u["role"], "lite": LITE, "alerts": n[0]["n"], "ai": ai.status(), "version": VERSION, "two_step": bool((await S["db"].q("SELECT totp IS NOT NULL AS t FROM users WHERE id=%s", (u["id"],)))[0]["t"])}
 
 
 # ---------- alerts, exposure, sources ----------
@@ -140,6 +176,7 @@ async def exposure(_=Depends(viewer)):
                    "worst": max(v, key=lambda x: ("none", "hash", "plaintext", "stealer").index(x["kind"]))["kind"]} for e, v in acc.items()),
                  key=lambda x: -x["score"])[:200]
     return {"domains": await summary(S["db"]), "accounts": top, "assets": sorted(await S["db"].domains(cfg())),
+            "surface": await S["db"].q("SELECT source,domain,host,ip,port,what,severity,detail,cves[1:8] AS cves,cardinality(cves) AS cve_count,link,last_seen FROM surface WHERE last_seen>now()-interval '14 days' ORDER BY severity DESC,host,port LIMIT 300"),
             "lookalikes": await S["db"].q("SELECT * FROM lookalikes ORDER BY (status='new') DESC,first_seen DESC LIMIT 300")}
 
 
@@ -393,21 +430,21 @@ async def analyse_file(request: Request, u=Depends(analyst)):
                         continue
                     line, chunk = head.split(b"\n", 1)
                     meta = json.loads(line)
-                    a = Analyser(await db.domains(cfg()), re.findall(r"[^\s,;<>\"']+@[^\s,;<>\"']+", str(meta.get("staff", ""))))
+                    a = Analyser(await db.domains(cfg()), re.findall(r"[^\s,;<>\"']{2,120}", str(meta.get("staff", ""))))
                 if held is None and a.first and len(chunk) < 4 and b"PK\x03\x04".startswith(chunk):
                     head = line + b"\n" + chunk; meta = None      # too short to tell what it is yet
                     continue
                 if held is None and a.first and chunk[:4] == b"PK\x03\x04":
-                    held, a.first = bytearray(), False
+                    held, a.first = io.BytesIO(), False
                 if held is not None:
-                    held += chunk
-                    if len(held) > 150_000_000:
+                    held.write(chunk); a.sha.update(chunk)
+                    if held.tell() > 150_000_000:
                         raise ValueError("The zip is larger than 150 MB. Unpack it first.")
                 elif chunk:
                     await asyncio.to_thread(a.feed, chunk)
             if held is not None:
-                a.sha.update(held); a.bytes = len(held)
-                await asyncio.to_thread(unzip, bytes(held), a)
+                a.bytes = held.tell()
+                await asyncio.to_thread(unzip, held, a)
         except (ValueError, zlib.error, zipfile.BadZipFile) as e:
             raise HTTPException(400, f"Could not read this file. {e}")
         if a is None or not a.bytes:
@@ -561,7 +598,7 @@ async def settings(u=Depends(viewer)):
     d["watch"] = await q("SELECT * FROM watch ORDER BY kind,term")
     d["assets"] = await q("SELECT * FROM assets ORDER BY domain")
     if u["role"] == "admin":
-        d["users"] = await q("SELECT id,username,role,active,last_login FROM users ORDER BY username")
+        d["users"] = await q("SELECT id,username,role,active,last_login,totp IS NOT NULL AS two_step FROM users ORDER BY username")
         d["tokens"] = await q("SELECT id,name,created_by,created_at,last_used FROM api_tokens WHERE revoked_at IS NULL ORDER BY id")
         d["audit"] = await q("SELECT at,actor,action,detail FROM audit ORDER BY id DESC LIMIT 200")
         d["collections"] = [{"id": k, "title": v[0]} for k, v in COLLECTIONS.items()]
@@ -622,7 +659,7 @@ async def set_asset(b: dict = Body(), u=Depends(admin)):
     if len(note) < 8:
         raise HTTPException(400, "Say why you may monitor this domain, for example: company domain, approved by the IT manager.")
     await db.q("INSERT INTO assets VALUES (%s,%s,%s) ON CONFLICT (domain) DO UPDATE SET authorization_note=excluded.authorization_note", (d, note, u["username"]))
-    for c in ("lookalikes", "crtsh", "github_code", "hibp"):
+    for c in ("lookalikes", "crtsh", "surface", "leakix", "github_code", "hibp"):
         await db.q("INSERT INTO run_requests(connector) VALUES (%s) ON CONFLICT DO NOTHING", (c,))
     await db.audit(u["username"], "added domain", f"{d}: {note}")
     return {"ok": True}
@@ -639,7 +676,7 @@ async def set_user(b: dict = Body(), u=Depends(admin)):
         auth.valid_new(name, pw)
         if await db.q("SELECT 1 FROM users WHERE username=%s", (name,)):
             raise HTTPException(400, "That username is taken.")
-        await db.q("INSERT INTO users(username,pw,role) VALUES (%s,%s,%s)", (name, auth.hash_pw(pw), role or "analyst"))
+        await db.q("INSERT INTO users(username,pw,role) VALUES (%s,%s,%s)", (name, await auth.slow(auth.hash_pw, pw), role or "analyst"))
         await db.audit(u["username"], "added user", f"{name} ({role or 'analyst'})")
         return {"ok": True}
     i = int(b["id"])
@@ -651,9 +688,11 @@ async def set_user(b: dict = Body(), u=Depends(admin)):
         await db.q("UPDATE users SET active=%s WHERE id=%s", (bool(b["active"]), i))
     if b.get("password"):
         auth.valid_new("ok", str(b["password"]).strip())
-        await db.q("UPDATE users SET pw=%s WHERE id=%s", (auth.hash_pw(str(b["password"]).strip()), i))
+        await db.q("UPDATE users SET pw=%s WHERE id=%s", (await auth.slow(auth.hash_pw, str(b["password"]).strip()), i))
+    if b.get("reset_two_step"):
+        await db.q("UPDATE users SET totp=NULL,totp_new=NULL WHERE id=%s", (i,))
     await db.q("DELETE FROM sessions WHERE user_id=%s", (i,))
-    await db.audit(u["username"], "changed user", f"{i}: " + ", ".join(k for k in ("role", "active", "password") if k in b))
+    await db.audit(u["username"], "changed user", f"{i}: " + ", ".join(k for k in ("role", "active", "password", "reset_two_step") if k in b))
     return {"ok": True}
 
 

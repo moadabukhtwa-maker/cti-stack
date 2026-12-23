@@ -8,7 +8,7 @@ x-app: &app
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  mem_limit: 512m
+  mem_limit: 256m
   logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
 x-db: &db postgresql://cti:${CTI_DB_PASSWORD}@cti-db/cti
 x-amqp: &amqp amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq/
@@ -16,8 +16,9 @@ x-amqp: &amqp amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@rabbitmq/
 services:
   cti-db:
     image: postgres:17-alpine
+    command: [postgres, -c, shared_buffers=64MB, -c, max_connections=40, -c, maintenance_work_mem=32MB, -c, jit=off]
     restart: unless-stopped
-    mem_limit: 1g
+    mem_limit: 512m
     environment: {POSTGRES_USER: cti, POSTGRES_PASSWORD: "${CTI_DB_PASSWORD}", POSTGRES_DB: cti}
     volumes: ["db:/var/lib/postgresql/data", "./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro"]
     healthcheck:
@@ -34,8 +35,12 @@ services:
     image: rabbitmq:4.3-alpine
     hostname: rabbitmq
     restart: unless-stopped
-    mem_limit: 768m
-    environment: {RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER}", RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS}"}
+    mem_limit: 384m
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS}"
+      # Two threads are plenty for one small queue; the default is one per processor core.
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +sbwt none +sbwtdcpu none +sbwtdio none -rabbit vm_memory_high_watermark 0.7"
     volumes: ["mq:/var/lib/rabbitmq"]
     healthcheck:
       test:
@@ -50,7 +55,7 @@ services:
   collector:
     <<: *app
     command: [python, -m, cti.collector]
-    mem_limit: 1g               # the ATT&CK file is about 55 MB of JSON
+    mem_limit: 640m             # the ATT&CK file is about 55 MB of JSON
     environment:
       DATABASE_URL: *db
       AMQP_URL: *amqp
@@ -60,6 +65,8 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       RANSOMWARE_LIVE_KEY: ${RANSOMWARE_LIVE_KEY:-}
       HIBP_API_KEY: ${HIBP_API_KEY:-}
+      SHODAN_API_KEY: ${SHODAN_API_KEY:-}
+      LEAKIX_API_KEY: ${LEAKIX_API_KEY:-}
       CIRCL_PDNS_USER: ${CIRCL_PDNS_USER:-}
       CIRCL_PDNS_PASSWORD: ${CIRCL_PDNS_PASSWORD:-}
     volumes: ["./config:/config:ro"]
@@ -84,7 +91,7 @@ services:
   console:
     <<: *app
     command: [uvicorn, cti.console:app, --host, 0.0.0.0, --port, "8000", --no-access-log, --proxy-headers, --forwarded-allow-ips, "*"]
-    mem_limit: 1g               # room for unpacking zip files on the Files page
+    mem_limit: 512m             # room for a 150 MB zip on the Files page
     environment:
       DATABASE_URL: *db
       CTI_LITE: "1"
@@ -100,6 +107,8 @@ services:
       RANSOMWARE_LIVE_KEY: ${RANSOMWARE_LIVE_KEY:+set}
       GITHUB_TOKEN: ${GITHUB_TOKEN:+set}
       HIBP_API_KEY: ${HIBP_API_KEY:+set}
+      SHODAN_API_KEY: ${SHODAN_API_KEY:+set}
+      LEAKIX_API_KEY: ${LEAKIX_API_KEY:+set}
       CIRCL_PDNS_USER: ${CIRCL_PDNS_USER:+set}
       AI_PROVIDER: ${AI_PROVIDER:-}
       AI_MODEL: ${AI_MODEL:-}
@@ -129,6 +138,7 @@ services:
   files:                        # one-shot: ./lite analyse FILE, or analyse-file.bat
     <<: *app
     profiles: [tools]
+    mem_limit: 640m
     restart: "no"
     entrypoint: [python, -m, cti.files]
     environment: {DATABASE_URL: *db}

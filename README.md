@@ -10,6 +10,8 @@ It is defensive and passive: it reads public sources and never scans, exploits o
 
 ![The Files page sorting a made-up infostealer log](docs/files.png)
 
+**For a national CERT:** see [Working as a CERT](#working-as-a-cert).
+
 **Contents:** [What you can do](#what-you-can-do) · [Requirements](#requirements) · [Install on Windows](#install-on-windows) · [Install on Linux](#install-on-linux) · [Install on macOS](#install-on-macos) · [First setup](#first-setup) · [Optional keys](#optional-keys) · [Everyday commands](#everyday-commands) · [Problems](#problems) · [How it works](#how-it-works) · [Analysing files](#analysing-files) · [Limits](#limits)
 
 ## What you can do
@@ -28,7 +30,7 @@ It is defensive and passive: it reads public sources and never scans, exploits o
 | Overview, Brief | What changed and what to patch first. The brief can go to Slack, Discord or email every day |
 | Vulnerabilities | Every CVE with an explained priority, matched to your product versions |
 | Ransomware | Victims claimed on leak sites, with alerts by keyword, country or sector (needs a key) |
-| Exposure | Lookalike domains, new certificates, breached accounts |
+| Exposure | Your websites as Shodan and LeakIX see them, lookalike domains, new certificates, breached accounts |
 | Intelligence, Graph, Timeline | Search and explore groups, malware, techniques, CVEs, IOCs and news |
 | Investigate | Extract and score IOCs, with outside lookups on request |
 | Files | Identify, check and sort data files |
@@ -44,7 +46,7 @@ It is defensive and passive: it reads public sources and never scans, exploits o
 | | Needed |
 |---|---|
 | System | 64-bit Windows 10 (22H2) or 11 (23H2 or newer), a current Linux, or a recent macOS |
-| Memory | 16 GB recommended. The containers together are capped at about 4.3 GB; 8 GB may work but is untested |
+| Memory | 16 GB recommended. The app uses about 0.6 GB and is capped at 2.3 GB; Docker itself needs more. 8 GB may work but is untested |
 | Disk | About 10 GB free |
 | Processor | Virtualization turned on in the BIOS/UEFI (Windows) |
 | Software | Docker with Compose v2, and Python 3 for creating the passwords file. Git is optional |
@@ -73,6 +75,7 @@ Docker Desktop (Windows and macOS) is free for personal use, education and small
 | `analyse-file.bat` | Drag a data file onto it to sort it |
 | `backup-windows.bat` | Saves the database to `backups` |
 | `share-with-team.bat` | Opens it to your network over HTTPS |
+| `limit-ram.bat` | Caps the memory of Docker and WSL at 3 GB |
 
 ## Install on Linux
 
@@ -153,6 +156,8 @@ Everything starts without keys. To add one, open `.env.lite` in a text editor, f
 | `NVD_API_KEY` | Free. Makes the first product import much faster |
 | `RANSOMWARE_LIVE_KEY` | Free. Fills the Ransomware page |
 | `HIBP_API_KEY` | Breached accounts on domains you have verified with Have I Been Pwned. Paid for larger domains |
+| `SHODAN_API_KEY` | More subdomains and the software behind each port. Open ports and possible CVEs work without it |
+| `LEAKIX_API_KEY` | Free. Exposed files and databases found on your domains |
 | `ABUSECH_AUTH_KEY` | ThreatFox IOCs. abuse.ch may ask companies for a paid plan |
 | `GITHUB_TOKEN` | Searches public GitHub code for secrets that mention your domains |
 | `CIRCL_PDNS_USER`, `CIRCL_PDNS_PASSWORD` | Passive DNS. Needs a CIRCL partner account |
@@ -192,6 +197,8 @@ ThreatFox, GitHub, HIBP and CIRCL also have to be switched on in `config/config.
 | `port is already allocated` | Change `CONSOLE_PORT` in `.env.lite`, start again and use the new number in the address |
 | The page does not open | Wait a minute, then read `start.log` and `run.log`, or `./lite logs console` |
 | The password is refused | Copy it again without spaces. To set a new one, change `CONSOLE_PASSWORD` in `.env.lite` and start again |
+| `Too many wrong passwords` | Wait the minutes shown. It allows 8 wrong passwords for one account and 30 from one address in five minutes. A browser that signed in to the account before is counted on its own, so others cannot lock you out |
+| Docker takes too much memory on Windows | Run `limit-ram.bat`. Windows lets Docker use half of the memory unless told otherwise. For another size, run `limit-ram.bat 4` in a terminal |
 | Pages are empty | Look at **Sources**. Feeds need time and internet access on the first run |
 | `Permission denied` for `/config` on Fedora or RHEL | SELinux: `sudo chcon -Rt container_file_t config sql` |
 
@@ -220,7 +227,9 @@ Open the **Files** page and drop a file, or use the command above. It takes leak
 | Works out what it is | Combo list, infostealer log, one organisation's accounts, table, or log |
 | Sorts it | By type, mail domain, website, hash type, and IOCs by danger. Sorted lists download as CSV |
 | Checks if a leak looks real | Age, repeats, generated addresses, padding, overlap with earlier leaks, and how many accounts are current staff |
-| Finds your accounts | For the domains in **Settings > Our domains**. They go to the Exposure page and raise one alert |
+| Finds your accounts | Addresses on your domains, and every account on your websites, including numbers and outside addresses. They go to the Exposure page and raise one alert |
+| Tells you what to act on | Administrator accounts, guessable passwords, shared passwords, organisations to notify. One click opens a case |
+| Reads search results | Lines such as `results.txt:12: Collection 7.txt:3456: https://site/login:user:password` are unwrapped, and the same login found in many files is counted once |
 | Finds known IOCs | IPs, domains, links, hashes and CVEs compared with the platform's intelligence |
 
 The verdict lists signs, not proof. The tool never tries a password on any service: that is unauthorised access, even to check a leak.
@@ -235,6 +244,39 @@ Other sources:
     echo example.com | leaker domain -j --no-write-db | ./lite breach import --format leaker -
 
 Always use `--no-write-db`: without it `leaker` saves plaintext passwords to disk.
+
+## Working as a CERT
+
+For a team that protects many organisations it does not run.
+
+1. **Organisations:** add each one with its domains, contact and importance, or paste the list from Excel. Fill in your own team's details, which sign the notices. Register only organisations your mandate covers.
+2. **Files:** drop a leak. It is split by organisation: the owner of the website gets the accounts on it, and the owner of a mail domain gets its addresses. Domains that nobody registered are listed too.
+3. **Notices:** review the draft in Arabic or English, copy it and send it yourself. The account list is a separate download without passwords. Nothing is sent from the app.
+4. **Follow-up:** mark it sent, confirmed and fixed. Late answers raise an alert: by default after 3, 7 or 14 days, by importance.
+5. **Monthly report:** sectors, response times and who is late. Print it or save it as PDF.
+
+A new leak only reports accounts the organisation has not been told about, and ones that came back after a fix. **Who does it concern?** finds the organisation behind a domain, an address or a CVE.
+
+Turn on **Settings > Two-step sign-in** for every person before using real data, and run it on a server your organisation controls with an encrypted disk. Never put organisation lists, leaks or `.env.lite` on GitHub.
+
+## Checking a hacked server
+
+1. On **Hacked server**, download the script for Linux or Windows and send it to the organisation. They run it as administrator. It only reads, and makes one file.
+2. Drop that file on the same page. Web logs (nginx, Apache, IIS), sign-in logs or a zip of a website work too, up to 2 GB (150 MB for a zip).
+3. The desk looks for web shells, back doors, password guessing, hidden accounts, bad scheduled tasks, stolen backups and cleared logs. It links them by address and time and shows **what most likely happened**, in order.
+4. Read the report in Arabic or English, correct it, and send it yourself.
+
+If the same attacker shows up on two servers, the desk tells you. The page also says what was **not** checked: no findings does not mean that the server is clean. Web shell rules were measured on 15,826 clean files of WordPress, Joomla and Drupal (no false alarms) and 821 files from a public web shell collection (77% found), so a new or well hidden one can be missed.
+
+To warn organisations about a CVE, type it under **Organisations > Who does it concern?** and press **Write a warning**.
+
+The idea of rebuilding the attack path comes from [GScan](https://github.com/grayddq/GScan). No code was copied from it.
+
+## Checking a phishing email
+
+On **Phishing email**, drop the reported message as an .eml or .msg file (up to 40 MB), or paste its source. The desk shows who really sent it, where the links go, what the attachments are, whether it imitates an organisation you protect, and what to block. It writes a warning in Arabic and English for you to send. No link is opened, no attachment is run and the email is not stored.
+
+Measured on public collections: 79% of 2,500 real phishing emails were flagged for a look (38% as suspicious or worse), and 94% of 2,500 normal emails were left alone. The normal ones are from 2002, so expect different numbers on your own mail. "No clear signs" does not mean safe. QR codes in pictures are not read.
 
 ## Sharing with the team
 
@@ -271,7 +313,7 @@ Set `AI_PROVIDER=ollama` to use a model on the same machine (nothing leaves it),
 - A version match is only as good as NVD's data. "Check version" means NVD or CISA does not say clearly.
 - News is linked to groups by exact name. Treat those links as leads.
 - Listing on a blocklist, or a gang's claim about a victim, is not proof.
-- One server, no high availability. Accounts use passwords only; there is no SSO or two-factor sign-in yet.
+- One server, no high availability. Two-step sign-in is available; there is no SSO yet.
 
 ## Data and licences
 

@@ -6,4 +6,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY cti ./cti
 RUN useradd -u 10001 cti && mkdir /spool /state && chown cti /spool /state
 USER cti
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2

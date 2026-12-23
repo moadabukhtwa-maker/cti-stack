@@ -20,14 +20,16 @@ connectors:                     # each one is independent; flip `enabled`. Licen
   phishing_db: {enabled: true,  interval: 3600, max: 20000}
   lookalikes:  {enabled: true,  interval: 86400}   # typos of the domains in Settings
   crtsh:       {enabled: true,  interval: 21600}   # new certificates for the domains in Settings
+  surface:     {enabled: true,  interval: 86400}   # Shodan view of the domains in Settings; SHODAN_API_KEY adds detail
+  leakix:      {enabled: true,  interval: 86400}   # needs LEAKIX_API_KEY (free)
   ransomware:  {enabled: true,  interval: 3600}    # needs RANSOMWARE_LIVE_KEY (free)
   threatfox:   {enabled: false, interval: 21600, days: 3}   # needs ABUSECH_AUTH_KEY; companies may need a paid plan
   github_code: {enabled: false, interval: 43200}   # needs GITHUB_TOKEN
   hibp:        {enabled: false, interval: 86400}   # needs HIBP_API_KEY and a verified domain
   circl_pdns:  {enabled: false, interval: 86400}   # needs CIRCL_PDNS_USER / _PASSWORD
   openphish:   {enabled: false, interval: 43200}   # not allowed for business use without written consent
-  rss:
-    enabled: true
+  rss:                          # security news; off by default, turn on if you want it
+    enabled: false
     interval: 1800
     feeds:
       - https://www.cisa.gov/cybersecurity-advisories/all.xml
@@ -46,6 +48,6 @@ darkweb:
   pages: []
   #  - http://<56-char-v3-address>.onion/
 
-retention_days: {exposures: 180, alerts: 90, seen: 365, stix: 365, audit: 365}
+retention_days: {notices: 730, exposures: 180, alerts: 90, seen: 365, stix: 365, audit: 365}
 notify: {min_severity: 60}
 brief: {enabled: true, hour: 6}   # daily brief to Slack, Discord or email at this hour, UTC

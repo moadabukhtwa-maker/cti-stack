@@ -1,8 +1,16 @@
 """Runs every enabled clearnet connector on its own schedule."""
-import asyncio, importlib, random
+import asyncio, contextlib, ctypes, gc, importlib, random
 from .common import Store, bundle, load_config, log
 
 BATCH = 200
+HEAVY, TURN = {"mitre", "sigma", "exploits", "epss", "phishing_db"}, asyncio.Lock()     # large files are read one at a time
+
+
+def give_back():
+    """Python keeps freed memory for itself. Return it to the computer after each run."""
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 async def run_once(name, module, conf, ctx, store, queue):
@@ -60,10 +68,12 @@ async def loop(name, conf, cfg, store, queue, first_delay=0):
     while True:
         try:
             await store.q("DELETE FROM run_requests WHERE connector=%s", (name,))
-            _, err = await run_once(name, module, conf, {"domains": sorted(await store.domains(cfg))}, store, queue)
+            async with TURN if name in HEAVY else contextlib.nullcontext():
+                _, err = await run_once(name, module, conf, {"domains": sorted(await store.domains(cfg))}, store, queue)
         except Exception:
             log.exception("%s: storage or queue unavailable", name)
             err = True
+        give_back()
         interval = conf.get("interval", 3600)
         left = (min(interval, 900) if err and "is not set" not in str(err) else interval) * random.uniform(0.95, 1.05)
         while left > 0:                       # "Run now" in the console ends the wait early

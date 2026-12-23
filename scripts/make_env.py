@@ -1,6 +1,6 @@
 import base64, os, secrets, sys, uuid
 src, dst = sys.argv[1:3]
-EXTRA = ("RANSOMWARE_LIVE_KEY", "OTX_API_KEY", "ABUSEIPDB_API_KEY", "GREYNOISE_API_KEY", "VT_API_KEY", "AI_PROVIDER", "AI_MODEL", "ANTHROPIC_API_KEY", "CTI_HOST")
+EXTRA = ("SHODAN_API_KEY", "LEAKIX_API_KEY", "RANSOMWARE_LIVE_KEY", "OTX_API_KEY", "ABUSEIPDB_API_KEY", "GREYNOISE_API_KEY", "VT_API_KEY", "AI_PROVIDER", "AI_MODEL", "ANTHROPIC_API_KEY", "CTI_HOST")
 if len(sys.argv) > 3:              # --upgrade: add settings that newer versions introduced, touch nothing else
     have = {l.split("=", 1)[0] for l in open(dst).read().splitlines() if "=" in l}
     new = [f"{k}=" for k in ("ABUSECH_AUTH_KEY", *EXTRA) if k not in have]

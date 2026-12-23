@@ -204,18 +204,24 @@ class Store:
                     await cp.write_row(r)
 
     async def migrate(self):
-        """Safe to run on every start, from several processes."""
+        """Upgrades the database once per version. The other processes wait, then skip it: running it again beside live work could deadlock."""
         from .schema import SCHEMA
+        version = hashlib.sha256(SCHEMA.encode()).hexdigest()[:16]
         async with self.pool.connection() as c, c.transaction():
             await c.execute("SELECT pg_advisory_xact_lock(4711)")
+            if (await (await c.execute("SELECT to_regclass('settings') IS NOT NULL AS ok")).fetchone())["ok"]:
+                done = await (await c.execute("SELECT value FROM settings WHERE key='schema'")).fetchone()
+                if done and done["value"] == version:
+                    return
             await c.execute(SCHEMA)
+            await c.execute("INSERT INTO settings VALUES ('schema',%s) ON CONFLICT (key) DO UPDATE SET value=excluded.value", (version,))
 
     async def audit(self, actor, action, detail=""):
         await self.q("INSERT INTO audit(actor,action,detail) VALUES (%s,%s,%s)", (actor, action, str(detail)[:500]))
 
     async def domains(self, cfg):
         """Domains from config.yml plus the ones added in Settings. Both need an authorization note."""
-        return owned_domains(cfg) | {r["domain"] for r in await self.q("SELECT domain FROM assets")}
+        return owned_domains(cfg) | {r["domain"] for r in await self.q("SELECT domain FROM assets UNION SELECT domain FROM org_domains")}
 
     async def add_alert(self, a):
         return await self.q(
@@ -256,6 +262,7 @@ class Store:
         n["alerts"] = await self.q("DELETE FROM alerts WHERE acked_at < now()-make_interval(days=>%s)", (days["alerts"],))
         n["seen"] = await self.q("DELETE FROM seen WHERE last_seen < now()-make_interval(days=>%s)", (days["seen"],))
         await self.q("DELETE FROM sessions WHERE expires < now()")
+        await self.q("DELETE FROM notice_accounts a USING notices n WHERE n.id=a.notice_id AND n.status IN ('fixed','cancelled') AND n.updated_at < now()-make_interval(days=>%s)", (days.get("notices", 730),))
         await self.q("DELETE FROM enrich_cache WHERE at < now()-interval '7 days'")
         await self.q("DELETE FROM audit WHERE at < now()-make_interval(days=>%s)", (days.get("audit", 365),))
         n["runs"] = await self.q("DELETE FROM runs WHERE started_at < now()-interval '30 days'")

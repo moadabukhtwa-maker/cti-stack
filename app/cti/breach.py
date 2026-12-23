@@ -14,7 +14,7 @@ from .common import Alert, Fetcher, Store, in_scope, load_config, log
 
 EMAIL = re.compile(r"^[a-z0-9._%+'-]{1,64}@([a-z0-9-]+\.)+[a-z]{2,}$")
 HASH = re.compile(r"^(\$[\w./$=,+-]{8,}|\{?[a-z0-9]+\}[\w+/=]{16,}|[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{56}|[a-f0-9]{64}|[a-f0-9]{96}|[a-f0-9]{128})$", re.I)
-PRIV = re.compile(r"^(admin|administrator|root|it|sysadmin|security|soc|vpn|finance|ceo|cto|ciso|cfo|devops|support)[._+@-]")
+PRIV = re.compile(r"^(admin|administrator|root|it|sysadmin|security|soc|vpn|finance|ceo|cto|ciso|cfo|devops|support)([._+@-]|$)", re.I)
 STEALER_SOURCES = {"hudsonrock", "whiteintel"}
 BASE = {"none": 10, "hash": 35, "plaintext": 60, "stealer": 80}
 
@@ -26,15 +26,16 @@ class Exposure:
     breach: str
     kind: str
     breach_date: date | None = None
+    owner: str = ""              # for logins to our own site that are a number, a name or an outside address
 
     @property
     def domain(self):
-        return self.email.rsplit("@", 1)[1]
+        return self.owner or self.email.rsplit("@", 1)[-1]
 
 
 def mask(email):
-    user, dom = email.split("@", 1)
-    return f"{user[0]}***@{dom}"
+    user, at, dom = email.partition("@")
+    return f"{user[0]}***@{dom}" if at else f"{user[:2]}***"
 
 
 def make(email, domains, **kw):
@@ -90,8 +91,79 @@ def classify(line):
     return m[1].lower(), kind, "", secret
 
 
+# Search tools put "results.txt:12: Collection 7.txt:3456: " in front of every line they found.
+FOUND = re.compile(r"^(?:[^:|]{1,200}\.(?:txt|csv|log|sql|json):\d+:\s*)+", re.I)
+HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
+LOGIN = re.compile(rf"^(?:[A-Z]{{2}}\s+)?((?:https?|android|ftp):)?(?://)?({HOST})(?::\d{{2,5}}(?=/))?(/[^\s:|]*)?(\s*[:|;]\s*|\s+)(.+)$", re.I)
+AFTER = re.compile(rf"^([^:|\s]{{2,120}})[:|]([^|]{{1,200}}?)[:|](https?://{HOST}(?:/[^\s:|]*)?)$", re.I)
+SPLIT_MAIL = re.compile(rf"^([\w.]{{0,30}}@{HOST})\s*[:|;]\s*(.*)$", re.I)
+LOST = re.compile(r"^decryption\s*:?\s*(failed\.?)?$", re.I)
+JUNK = re.compile(rf"^(?:https?|decryption|password|username|user|login|unknown|null|none|n/a)$|t\.me|^(?:www\.)?{HOST}/|\s\S*\s", re.I)
+
+
+@dataclass(frozen=True)
+class Login:
+    site: str
+    path: str
+    user: str
+    secret: str                  # only looked at in memory; empty when the thief's tool could not decrypt it
+
+
+def unwrap(line):
+    """(line without the search tool's prefix, name of the collection file it was found in)"""
+    if ":" in line[:210] and (m := FOUND.match(line)):
+        return line[m.end():], re.split(r":\d+:\s*", m[0])[-2].strip()
+    return line, ""
+
+
+def parse_login(line, domains=()):
+    """A website login: url:user:password with : | ; or spaces, in either order. None if it is not one, False if it is damaged."""
+    line = re.sub(r":https?://https?$", "", line.strip())
+    if m := AFTER.match(line):
+        line = f"{m[3]}:{m[1]}:{m[2]}"
+    m = LOGIN.match(line)
+    if not m:
+        return None
+    scheme, site, path, sep, rest = m.groups()
+    site, path = site.lower().removeprefix("www."), path or ""
+    mine = in_scope(site, domains)
+    if not (scheme or path or mine) or (not sep.strip() and not mine):
+        return None
+    r = re.match(r"^([^:|;]{1,120}?)(\s*)[:|;](\s*)(.*)$", rest)
+    if not r:
+        return None
+    user, secret = r[1].rstrip("\\").strip(), r[4].strip()
+    if sep.endswith(" ") and sep.strip() and not r[2]:
+        return None                              # "https://x/y: error: text" is an ordinary log line
+    if "@" not in user and (s := SPLIT_MAIL.match(secret)):
+        user, secret = user + s[1], s[2]         # an address that was cut by a stray colon
+    if "@" in user:
+        user = user.replace(" ", "")
+    if len(user) < 2 or not user[0].isalnum() or JUNK.search(user) or JUNK.search(secret) and "/" in secret:
+        return False
+    return Login(site, path.lower(), user.lower(), "" if LOST.match(secret) else secret)
+
+
+def weakness(user, secret):
+    """Why a password is easy to guess, in words that do not reveal it."""
+    low, name = secret.lower(), re.split(r"[@._\d-]", user.lower())[0]
+    if not secret:
+        return ""
+    if secret.isdigit() and len(secret) <= 6:
+        return "short number"
+    if re.search(r"(?<!\d)0?9[1-5]\d{7}(?!\d)", secret):
+        return "contains a phone number"
+    if re.fullmatch(r"(.)\1*|.*(?:123456|12345678|qwerty|password|p@ssw0rd|abcd1234).*", low):
+        return "common password"
+    if len(name) >= 4 and name in low:
+        return "contains the user name"
+    if len(secret) < 8:
+        return "under 8 characters"
+    return "only numbers" if secret.isdigit() else ""
+
+
 def parse_combo(line, domains, name="local-dump"):
-    c = classify(line)
+    c = classify(unwrap(line)[0])
     return make(c[0], domains, source="local", breach=name, kind=c[1]) if c else None
 
 

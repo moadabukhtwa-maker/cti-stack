@@ -5,6 +5,7 @@ from email.message import EmailMessage
 from pathlib import Path
 
 import httpx
+from .cert import overdue
 from .common import Alert, Store, bundle, load_config, log, sco
 from .darkweb import allowed
 from .intel import brief, brief_text, changed, correlate
@@ -185,6 +186,7 @@ async def main():
             store_locally(store, queue) if lite else forward(queue), every(30, lambda: drain_spool(store, queue)),
             every(60, lambda: notify(store, cfg["notify"]["min_severity"], client)),
             every(86400, lambda: store.purge(cfg["retention_days"])),
+            every(3600, lambda: overdue(store)),
             *([every(60, lambda: correlate_if_changed(store)), every(600, lambda: daily_brief(store, cfg.get("brief") or {}, client))] if lite else []))
 
 

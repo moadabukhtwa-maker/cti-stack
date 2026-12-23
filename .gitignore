@@ -6,5 +6,4 @@ reports/
 *.dump
 __pycache__/
 .pytest_cache/
-start.log
-run.log
+*.log

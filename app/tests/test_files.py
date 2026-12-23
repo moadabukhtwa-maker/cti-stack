@@ -40,7 +40,7 @@ def test_a_recent_date_alone_proves_nothing():
     from datetime import date
     rows = [f"https://vpn.acme.test:n{chr(97 + i % 26)}{chr(97 + i // 26)}@acme.test:Pw{i}" for i in range(60)] + [str(date.today())]
     kind, trust, signs, *_ = run("\n".join(rows).encode()).judge()
-    assert trust == "Cannot tell" and any("newest date" in t for _, t in signs) and any("staff list" in t for _, t in signs)
+    assert trust == "Cannot tell" and any("newest date" in t for _, t in signs) and any("current user list" in t for _, t in signs)
 
 
 def test_made_up_file_is_flagged():
@@ -83,3 +83,30 @@ def test_gzip_zip_and_office_files():
 def test_empty_and_binary_do_not_crash():
     for d in (b"\n\n", bytes(range(256)) * 50, b"\x1f\x8b"):
         assert isinstance(run(d).judge()[0], str)
+
+
+def test_search_results_from_many_collections():
+    """Made-up lines in the shape analysts really get: results.txt:N: collection.txt:N: url:user:password"""
+    u, L = "portal.acme.test/srs/login.aspx", []
+    for f in range(6):
+        for i in range(30):
+            scheme, sep = ("https://", ""), (":", "|", " : ")[i % 3]
+            L.append(f"matches_1a.txt:{len(L)}: @SOME_CHANNEL - {f} (2).txt:{i * 77}: {scheme[f % 2]}{u}{sep}{2050000 + i}{sep}{1000 + i}")
+        L += [f"m.txt:1: c{f}.txt:9: https://{u}:admin:Str0ng&Unusual", f"m.txt:1: c{f}.txt:9: https://www.{u}:sara@mail.tld:Decryption failed.", f"m.txt:2: c{f}.txt:8: 2059999:77:01:https://{u}",
+              f"m.txt:2: c{f}.txt:8: https://{u}:{u}:zzz", f"m.txt:2: c{f}.txt:8: LY https://{u}:omar200:8@uni.test:Omar#2008x"]
+    a = run("\n".join(L).encode()); kind, trust, signs, dup, _ = a.judge()
+    assert kind == "Infostealer log" and trust == "Cannot tell" and a.unique() == 35 and dup > 75 and len(a.sources) == 12 and a.damaged == 6
+    assert len(a.ours) == 34 and {"admin", "sara@mail.tld", "2050007", "2059999", "omar2008@uni.test"} <= set(a.ours) and a.ours["2050007"]["owner"] == "acme.test"
+    assert not a.ours["sara@mail.tld"]["secrets"] and a.pages["/srs/login.aspx"] == 204 and len(a.ours["2050007"]["sources"]) == 6
+    text = " ".join(t for _, t in a.findings())
+    assert "six digits or fewer" in text and "1 look like administrator" in text and "Str0ng" not in repr(vars(a)["ours"]) + text and "1007" not in text
+
+
+def test_login_parser_leaves_ordinary_lines_alone():
+    from cti.breach import parse_login as p
+    d = ["acme.test"]
+    for l in ("GET https://acme.test/a.php 200", "https://x.tld/a: error: timeout", "2026-01-02 10:11:12 host.tld:443: ok", "45.155.205.233:80:open", "bob@a.tld:pw", "example.org:443:ssh"):
+        assert not p(l, d), l
+    assert p("https://acme.test/::", d) in (None, False) and p("https://acme.test:https://http", d) in (None, False)
+    x = p("https://acme.test/in 123456:77", d); assert (x.user, x.secret) == ("123456", "77")
+    x = p("https://acme.test:8443/in:ann:a:b;c", d); assert x.secret == "a:b;c" and x.path == "/in"

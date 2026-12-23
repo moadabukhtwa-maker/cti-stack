@@ -44,6 +44,9 @@ CREATE INDEX IF NOT EXISTS victims_date ON victims(discovered DESC);
 CREATE TABLE IF NOT EXISTS assets (domain text PRIMARY KEY, authorization_note text NOT NULL, added_by text, added_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS lookalikes (domain text PRIMARY KEY, asset text NOT NULL, technique text NOT NULL, ip text, first_seen timestamptz NOT NULL DEFAULT now(),
   last_seen timestamptz NOT NULL DEFAULT now(), status text NOT NULL DEFAULT 'new', note text NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS surface (id bigserial PRIMARY KEY, source text NOT NULL, domain text NOT NULL, host text NOT NULL, ip text NOT NULL, port int NOT NULL, what text NOT NULL,
+  severity int NOT NULL, detail text NOT NULL DEFAULT '', cves text[] NOT NULL DEFAULT '{}', link text NOT NULL DEFAULT '', first_seen timestamptz NOT NULL DEFAULT now(),
+  last_seen timestamptz NOT NULL DEFAULT now(), UNIQUE (source, host, ip, port, what));
 CREATE TABLE IF NOT EXISTS watch (id serial PRIMARY KEY, kind text NOT NULL CHECK (kind IN ('keyword','country','sector')), term text NOT NULL,
   severity int NOT NULL DEFAULT 70, added_by text, added_at timestamptz NOT NULL DEFAULT now(), UNIQUE (kind, term));
 
@@ -67,6 +70,27 @@ CREATE TABLE IF NOT EXISTS enrich_cache (provider text NOT NULL, value text NOT 
 CREATE TABLE IF NOT EXISTS file_reports (id bigserial PRIMARY KEY, name text NOT NULL, sha256 text NOT NULL, bytes bigint NOT NULL, by text NOT NULL,
   at timestamptz NOT NULL DEFAULT now(), summary jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS run_requests (connector text PRIMARY KEY, at timestamptz NOT NULL DEFAULT now());
+
+-- national CERT: organisations, notices, follow-up
+CREATE TABLE IF NOT EXISTS orgs (id serial PRIMARY KEY, name text NOT NULL, name_ar text NOT NULL DEFAULT '', sector text NOT NULL DEFAULT 'Other', importance int NOT NULL DEFAULT 2 CHECK (importance BETWEEN 1 AND 3),
+  contact text NOT NULL DEFAULT '', email text NOT NULL DEFAULT '', phone text NOT NULL DEFAULT '', active bool NOT NULL DEFAULT true, added_by text, added_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS orgs_name ON orgs(lower(name));
+CREATE TABLE IF NOT EXISTS org_domains (domain text PRIMARY KEY, org_id int NOT NULL REFERENCES orgs ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS notices (id serial PRIMARY KEY, org_id int NOT NULL REFERENCES orgs, file_name text NOT NULL, sha256 text NOT NULL, sources int NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','sent','confirmed','fixed','cancelled')), tlp text NOT NULL DEFAULT 'amber+strict', due date, text_ar text, text_en text, created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), sent_at timestamptz, confirmed_at timestamptz, fixed_at timestamptz, UNIQUE (org_id, sha256));
+-- No password column on purpose: only whether it was readable, and why it is weak.
+CREATE TABLE IF NOT EXISTS notice_accounts (notice_id int NOT NULL REFERENCES notices ON DELETE CASCADE, account text NOT NULL, why text NOT NULL, readable bool NOT NULL, weak text NOT NULL, sites text[] NOT NULL,
+  files int NOT NULL, privileged bool NOT NULL, back bool NOT NULL, PRIMARY KEY (notice_id, account));
+CREATE INDEX IF NOT EXISTS notice_accounts_account ON notice_accounts(account);
+CREATE TABLE IF NOT EXISTS notice_log (id bigserial PRIMARY KEY, notice_id int NOT NULL REFERENCES notices ON DELETE CASCADE, at timestamptz NOT NULL DEFAULT now(), by text NOT NULL, action text NOT NULL, note text NOT NULL DEFAULT '');
+-- Checks of hacked servers: findings only, never the evidence.
+CREATE TABLE IF NOT EXISTS incidents (id serial PRIMARY KEY, name text NOT NULL, org_id int REFERENCES orgs, by text NOT NULL, at timestamptz NOT NULL DEFAULT now(), status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','reported','fixed')),
+  tlp text NOT NULL DEFAULT 'amber+strict', data jsonb NOT NULL, attackers text[] NOT NULL DEFAULT '{}', text_ar text, text_en text, case_id int REFERENCES cases ON DELETE SET NULL);
+CREATE INDEX IF NOT EXISTS incidents_attackers ON incidents USING gin (attackers);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_new text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last bigint NOT NULL DEFAULT 0;
 
 -- IOC score: reported confidence, plus 10 per extra source, halved after each half-life without a new report.
 CREATE OR REPLACE FUNCTION ioc_score(d jsonb, seen date) RETURNS int LANGUAGE sql STABLE AS $$

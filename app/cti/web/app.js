@@ -1,25 +1,30 @@
 // All text from feeds goes through textContent. Nothing here uses innerHTML.
 import {h, api, qs, go, fmt, date, when, label, kind, flags, show, open, root, state, can, link, toast, act, select, prio, cls} from './core.js';
 import {files} from './files.js';
+import {orgs, notices, notice, report} from './cert.js';
+import {checks, check} from './incidents.js';
+import {mail} from './mail.js';
 import {graph} from './graph.js';
 import {search, timeline, vulns, investigate, attack, detections, ransomware, ask, rule, facts} from './research.js';
 import {overview, alerts, cases, caseview, exposure, brief, sources, settings} from './work.js';
 
 // name: [label, page, needs lite mode, starts a new group]
 const PAGES = {overview: ['Overview', overview, 1], brief: ['Brief', brief, 1], alerts: ['Alerts', alerts], cases: ['Cases', cases],
+  files: ['Files', files, 0, 1], notices: ['Notices', notices], orgs: ['Organisations', orgs], checks: ['Hacked server', checks], mail: ['Phishing email', mail], report: ['Monthly report', report],
   vulns: ['Vulnerabilities', vulns, 1, 1], ransomware: ['Ransomware', ransomware, 1], exposure: ['Exposure', exposure],
-  search: ['Intelligence', search, 1, 1], investigate: ['Investigate', investigate, 1], files: ['Files', files], ask: ['Ask', ask, 1], graph: ['Graph', graph, 1], attack: ['ATT&CK', attack, 1], detections: ['Detection rules', detections, 1], timeline: ['Timeline', timeline, 1],
+  search: ['Intelligence', search, 1, 1], investigate: ['Investigate', investigate, 1], ask: ['Ask', ask, 1], graph: ['Graph', graph, 1], attack: ['ATT&CK', attack, 1], detections: ['Detection rules', detections, 1], timeline: ['Timeline', timeline, 1],
   sources: ['Sources', sources, 0, 1], settings: ['Settings', settings]};
-const HIDDEN = {case: ['Case', caseview, 0, 0, 'cases']};
+const HIDDEN = {case: ['Case', caseview, 0, 0, 'cases'], notice: ['Notice', notice, 0, 0, 'notices'], check: ['Server check', check, 0, 0, 'checks']};
 
 state.login = () => {
   state.view++; closePanel(); state.me = null;
   const err = h('p', {className: 'err', role: 'alert'}), u = h('input', {name: 'user', autocomplete: 'username', required: true}), p = h('input', {name: 'password', type: 'password', autocomplete: 'current-password', required: true});
+  const c = h('input', {name: 'code', inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 7}), code = h('label', {hidden: true}, 'Code from your authenticator app', c);
   const see = h('input', {type: 'checkbox', onchange: () => p.type = see.checked ? 'text' : 'password'});
   root.replaceChildren(h('div', {className: 'login'}, h('h1', {}, 'CTI desk'), h('form', {onsubmit: async e => {
     e.preventDefault(); err.textContent = '';
-    try { await api('login', {user: u.value, password: p.value}); start(); } catch (x) { err.textContent = x.message; p.select(); }
-  }}, h('label', {}, 'Username', u), h('label', {}, 'Password', p), h('label', {}, h('span', {}, see, ' Show password')), err, h('button', {className: 'main'}, 'Sign in'),
+    try { await api('login', {user: u.value, password: p.value, code: c.value}); start(); } catch (x) { err.textContent = x.message; if (/authenticator/.test(x.message)) { code.hidden = false; c.focus(); } else p.select(); }
+  }}, h('label', {}, 'Username', u), h('label', {}, 'Password', p), h('label', {}, h('span', {}, see, ' Show password')), code, err, h('button', {className: 'main'}, 'Sign in'),
     h('p', {className: 'soft'}, 'First sign-in: username analyst, password in .env.lite or from copy-password.bat.'))));
   u.focus();
 };

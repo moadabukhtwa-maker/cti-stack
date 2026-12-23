@@ -11,7 +11,8 @@ import argparse, asyncio, csv, hashlib, io, json, math, re, sys, zipfile, zlib
 from collections import Counter
 from datetime import date
 
-from .breach import HASH, announce, classify, save, Exposure
+from .breach import HASH, PRIV, Exposure, announce, classify, parse_login, save, unwrap, weakness
+from .cert import prepare, unregistered
 from .common import Store, in_scope, load_config
 from .extract import FILES, refang
 
@@ -52,6 +53,7 @@ class Analyser:
         self.bytes = self.lines = self.creds = 0
         self.kinds, self.mail_domains, self.sites, self.iocs, self.hashes = Counter(), Counter(), Counter(), Counter(), Counter()
         self.ours, self.head, self.newest = {}, [], ""
+        self.sources, self.pages, self.pairs, self.damaged, self.lost = Counter(), Counter(), set(), 0, 0
         self.shapes, self.secrets, self.sampled = Counter(), Counter(), 0
         self.bitmap, self.sha, self.tail, self.out, self.gz, self.first = bytearray(BITS // 8), hashlib.sha256(), b"", 0, None, True
 
@@ -97,13 +99,21 @@ class Analyser:
             if not raw.strip():
                 continue
             self.lines += 1
-            h = hash(raw.strip()) % BITS
-            self.bitmap[h >> 3] |= 1 << (h & 7)
-            line = raw[:20000].decode("utf-8", "replace")
+            line, source = unwrap(raw[:20000].decode("utf-8", "replace"))
+            if source and (source in self.sources or len(self.sources) < 50_000):
+                self.sources[source] += 1
             if len(self.head) < 3000:
                 self.head.append(line)
-            if "@" in line and (c := classify(line)):
-                self.account(*c)
+            login = parse_login(line, self.domains)
+            # The same login is one login, however its address was written and wherever it was found.
+            h = hash((login.site, login.user, login.secret) if login else line.strip() if source else raw.strip()) % BITS
+            self.bitmap[h >> 3] |= 1 << (h & 7)
+            if login:
+                self.account(login.user, "hash" if HASH.match(login.secret) else "stealer", login.site, login.secret, source, login.path)
+            elif login is False:
+                self.damaged += 1
+            elif "@" in line and (c := classify(line)):
+                self.account(*c, source)
         joined = b"\n".join(parts)
         for m in DATE.finditer(joined):
             d = b"-".join(m.groups()).decode()
@@ -114,28 +124,41 @@ class Analyser:
                 if k := ioc_kind(v):
                     self.iocs[k] += 1
 
-    def account(self, email, kind, site, secret):
-        dom = email.rsplit("@", 1)[1]
+    def account(self, email, kind, site, secret, source="", page=""):
+        dom = email.rsplit("@", 1)[1] if "@" in email else ""
         self.creds += kind != "none"
         self.kinds[kind] += 1
-        self.mail_domains[dom] += 1
+        if dom:
+            self.mail_domains[dom] += 1
+        self.lost += kind == "stealer" and not secret
         if len(self.mail_domains) > 400_000:
             self.mail_domains = Counter(dict(self.mail_domains.most_common(100_000)))
         if site and (site in self.sites or len(self.sites) < 200_000):
             self.sites[site] += 1
         if kind == "hash":
             self.hashes["bcrypt" if secret[:2] == "$2" else {32: "MD5 or NTLM", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}.get(len(secret), "other")] += 1
-        if self.sampled < 50_000:
+        if self.sampled < 50_000 and (pair := hash((email, secret))) not in self.pairs:
             self.sampled += 1
+            self.pairs.add(pair)
             shape = re.sub(r"\d+", "#", email.split("@")[0])
-            self.shapes[shape if "#" in shape else ""] += 1
+            self.shapes[shape if "#" in shape and dom else ""] += 1
             if secret:
                 self.secrets[hash(secret)] += 1
-        if in_scope(dom, self.domains) and (email in self.ours or len(self.ours) < 100_000):
-            o = self.ours.setdefault(email, {"kinds": set(), "sites": Counter()})
+        # Ours: an address on our domain, or any account on a website of ours, whatever its user name looks like.
+        owner = next((d for d in sorted(self.domains, key=len, reverse=True) if in_scope(dom, [d])), "") or next((d for d in sorted(self.domains, key=len, reverse=True) if site and in_scope(site, [d])), "")
+        if owner and (email in self.ours or len(self.ours) < 100_000):
+            o = self.ours.setdefault(email, {"kinds": set(), "sites": Counter(), "owner": owner, "secrets": set(), "sources": set(), "seen": 0, "weak": Counter()})
             o["kinds"].add(kind)
+            o["seen"] += 1
+            if source and len(o["sources"]) < 1000:
+                o["sources"].add(source)
+            if secret and kind != "hash" and hash(secret) not in o["secrets"]:
+                o["secrets"].add(hash(secret))
+                o["weak"][weakness(email, secret)] += 1
             if site:
                 o["sites"][site] += 1
+                if in_scope(site, self.domains):
+                    self.pages[page or "/"] += 1
 
     def unique(self):
         zero = BITS - sum(b.bit_count() for b in memoryview(self.bitmap).cast("Q"))
@@ -176,7 +199,8 @@ class Analyser:
         if not self.leaky:
             kind = "Table with email addresses" if cols and total else "Table" if cols else "Log or text" if self.iocs else "Text with email addresses" if total else "Unrecognised data"
             return kind, "", [], dup, cols
-        top, n = self.mail_domains.most_common(1)[0]
+        top, n = self.mail_domains.most_common(1)[0] if self.mail_domains else ("", 0)
+        gathered = len(self.sources) >= 3
         site, sn = self.sites.most_common(1)[0] if self.sites else ("", 0)
         good, bad, note = [], [], []
         if self.kinds["stealer"] > total * 0.5:
@@ -189,7 +213,12 @@ class Analyser:
             bad.append("Addresses from many unrelated services. Lists like this are usually recycled from old breaches.")
         if sn > total * 0.6:
             note.append(f"Most logins are for one website: {site}.")
-        if dup >= 30:
+            if not in_scope(site, self.domains):
+                note.append(f"To list the accounts on {site}, add it under Settings > Our domains.")
+            note.append("The logins come from people's devices or from shared lists. Nothing here shows that the website itself was broken into.")
+        if gathered:
+            note.append(f"This is a search result from {len(self.sources)} collection files" + (f", so the {dup}% repeats are expected" if dup >= 30 else "") + ". These logins are passed around: they may be old, but any that still work are open to everyone who has the files.")
+        elif dup >= 30:
             bad.append(f"About {dup}% of the lines are repeats.")
         shape, k = self.shapes.most_common(1)[0]
         if self.sampled >= 20 and k > self.sampled * 0.5 and shape:
@@ -204,18 +233,48 @@ class Analyser:
             if self.staff:
                 hit = len(set(self.ours) & self.staff)
                 share = round(100 * hit / len(self.ours))
-                (good if share >= 30 else bad).append(f"{hit} of {len(self.ours)} of our accounts are current staff ({share}%).")
+                (good if share >= 30 else bad).append(f"{hit} of {len(self.ours)} of our accounts exist today ({share}%).")
             if known_before:
                 (bad if known_before > len(self.ours) * 0.6 else note).append(f"{known_before} of {len(self.ours)} of our accounts were already known from earlier leaks.")
             elif known_before == 0:
                 note.append("None of our accounts here were known before.")
         # Only a match with real staff is strong enough to call a leak genuine. A recent date is easy to fake.
-        staffed = any("current staff" in g for g in good)
+        staffed = any("exist today" in g for g in good)
         trust = ("Probably made up or padded" if any("generated" in b or "padding" in b for b in bad) else "Probably genuine" if staffed and len(good) >= len(bad)
                  else "Probably recycled" if len(bad) > len(good) else "Cannot tell")
         if trust == "Cannot tell" and self.ours and not self.staff:
-            note.append("Paste your current staff list under “Check against current staff” for a real answer.")
+            note.append("For a real answer, get the current user list from the website owner and paste it under “Check against current accounts”.")
         return kind, trust, [*(["+", g] for g in good), *(["-", b] for b in bad), *([" ", x] for x in note)], dup, cols
+
+    def findings(self):
+        """What to act on, for the accounts that are ours."""
+        n, out = len(self.ours), []
+        if not n:
+            return out
+        def share(k):
+            return f"{k} of {n} accounts ({round(100 * k / n)}%)"
+        weak, users = Counter(), Counter()
+        for o in self.ours.values():
+            weak.update(w for w in o["weak"] if w)
+            users.update(o["secrets"])
+        if priv := sum(bool(PRIV.match(e)) for e in self.ours):
+            out.append(["high", f"{priv} look like administrator or shared accounts. Handle these first."])
+        if got := sum(bool(o["secrets"]) for o in self.ours.values()):
+            out.append(["high", f"{share(got)} have a readable password. Reset them, end their open sessions, and check their sign-ins."])
+        if n - got:
+            out.append(["mid", f"{share(n - got)} have no readable password in this file. The login was still taken, so reset them too."])
+        if weak["short number"] >= max(3, n * 0.1):
+            out.append(["high", f"{share(weak['short number'])} use a number of six digits or fewer. The website accepts passwords that can be guessed in minutes: a reset alone will not fix that. Change the password rule and limit wrong attempts."])
+        other = sum(v for k, v in weak.items() if k != "short number")
+        if other:
+            out.append(["mid", f"{other} more passwords are easy to guess: " + ", ".join(f"{v} {k}" for k, v in weak.most_common() if k != "short number") + "."])
+        if many := [c for c in users.values() if c >= 3]:
+            out.append(["mid", f"{len(many)} password{"s are each" if len(many) > 1 else " is"} shared by three or more accounts, up to {max(many)}. They may be default passwords, or one person using several accounts."])
+        if multi := sum(len(o["secrets"]) >= 2 for o in self.ours.values()):
+            out.append(["mid", f"{multi} accounts appear with more than one password. The person may have changed it and been caught again, so check the device."])
+        if self.damaged:
+            out.append(["", f"{self.damaged} damaged lines were skipped. They hold no usable login."])
+        return out
 
     @staticmethod
     def _ok(d):
@@ -226,9 +285,9 @@ class Analyser:
 
 
 def unzip(raw, a):
-    """Feed every text member of a zip. The archive itself has to fit in memory."""
+    """Feed every text member of a zip, given as bytes or an open BytesIO. The archive itself has to fit in memory."""
     names = []
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+    with zipfile.ZipFile(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as z:
         if "xl/workbook.xml" in z.namelist() or "word/document.xml" in z.namelist():
             raise ValueError("This is an Office file. Save it as CSV or text first.")
         for i in z.infolist():
@@ -254,18 +313,23 @@ async def report(store, a, name, by, keep=False):
     known = {r["email"] for r in await store.q("SELECT DISTINCT email FROM exposures WHERE email=ANY(%s) AND breach<>%s", (list(a.ours), name))} if a.ours else set()
     kind, trust, signs, dup, cols = a.judge(len(known))
     rank = ("stealer", "plaintext", "hash", "none")
-    ours = [{"email": e, "worst": next(k for k in rank if k in o["kinds"]), "sites": [s for s, _ in o["sites"].most_common(5)], "staff": e in a.staff if a.staff else None, "known": e in known} for e, o in a.ours.items()]
-    ours.sort(key=lambda x: (rank.index(x["worst"]), x["email"]))
+    ours = [{"email": e, "worst": next(k for k in rank if k in o["kinds"]), "sites": [s for s, _ in o["sites"].most_common(5)], "staff": e in a.staff if a.staff else None, "known": e in known,
+             "admin": bool(PRIV.match(e)), "owner": o["owner"], "passwords": len(o["secrets"]), "weak": next((w for w, _ in o["weak"].most_common() if w), ""), "seen": o["seen"], "sources": len(o["sources"])} for e, o in a.ours.items()]
+    ours.sort(key=lambda x: (not x["admin"], rank.index(x["worst"]), not x["passwords"], x["weak"] != "short number", not x["weak"], -x["sources"], x["email"]))
+    orgs = Counter(d for e in a.ours if "@" in e and (d := e.rsplit("@", 1)[1]) not in MAIL)
     saved = 0
     if keep and a.leaky:
         per = {}
         for o in ours:
             for k in a.ours[o["email"]]["kinds"]:
-                x = Exposure(o["email"], "file", name, k)
+                x = Exposure(o["email"], "file", name, k, owner=o["owner"])
                 if await save(store, x, alert=False):
                     saved += 1
                     per.setdefault(x.domain, {}).setdefault(k, set()).add(x.email)
         await announce(store, name, per)
+    registered = {x["domain"]: x["org_id"] for x in await store.q("SELECT domain,org_id FROM org_domains")}
+    base = {"name": name, "sha256": sha, "sources": len(a.sources), "ours": ours}
+    parts = await prepare(store, base, by) if keep and a.leaky and registered else []
     iocs, hits = [], {}
     if a.iocs and not a.leaky:
         vals = list({v for _, v in a.iocs})
@@ -279,9 +343,9 @@ async def report(store, a, name, by, keep=False):
         iocs.sort(key=lambda x: (x["id"] is None, -(x["score"] or 0), -x["count"], x["value"]))
     out = {"name": name, "bytes": a.bytes, "sha256": sha, "lines": a.lines, "duplicates": dup, "kind": kind, "trust": trust, "signs": signs, "leak": a.leaky,
            "types": dict(a.kinds), "hashes": dict(a.hashes.most_common(6)), "domains": a.mail_domains.most_common(15), "domain_count": len(a.mail_domains), "sites": a.sites.most_common(15) if a.leaky else [],
-           "newest": a.newest, "columns": cols, "ioc_count": len(a.iocs) if not a.leaky else 0, "ioc_known": len(hits), "ioc_types": dict(Counter(k for k, _ in a.iocs)) if not a.leaky else {}}
+           "newest": a.newest, "findings": a.findings(), "orgs": orgs.most_common(40), "pages": a.pages.most_common(8), "sources": len(a.sources), "damaged": a.damaged, "columns": cols, "ioc_count": len(a.iocs) if not a.leaky else 0, "ioc_known": len(hits), "ioc_types": dict(Counter(k for k, _ in a.iocs)) if not a.leaky else {}}
     await store.q("INSERT INTO file_reports(name,sha256,bytes,by,summary) VALUES (%s,%s,%s,%s,%s::jsonb)", (name, sha, a.bytes, by, json.dumps({**out, "ours": len(ours), "saved": saved}).replace("\\u0000", "")))
-    return {**out, "ours": ours, "saved": saved, "iocs": iocs[:2000], "seen_before": before[0] if before else None, "watching": sorted(a.domains)}
+    return {**out, "ours": ours, "saved": saved, "iocs": iocs[:2000], "split": parts, "unregistered": unregistered(ours, registered, MAIL) if a.leaky else [], "seen_before": before[0] if before else None, "watching": sorted(a.domains)}
 
 
 TYPES = {"none": "Email only", "hash": "Password hash", "plaintext": "Plaintext password", "stealer": "Infostealer login"}
@@ -294,19 +358,23 @@ def as_text(r):
     if r["seen_before"]:
         o.append(f"Note:       this exact file was analysed before, on {r['seen_before']['at']:%Y-%m-%d} by {r['seen_before']['by']}")
     o += [f"  {s} {t}" for s, t in r["signs"]]
+    if r["findings"]:
+        o += ["", "What to act on:"] + [f"  - {t}" for _, t in r["findings"]]
     if r["types"]:
         o += ["", "Sorted by type:"] + [f"  {TYPES[k]:<20}{n:>12,}" for k, n in sorted(r["types"].items(), key=lambda x: -x[1])]
     if r["domains"]:
         o += ["", f"Sorted by mail domain ({r['domain_count']:,} in total):"] + [f"  {d:<34}{n:>12,}" for d, n in r["domains"]]
     if r["sites"]:
         o += ["", "Websites the logins are for:"] + [f"  {d:<34}{n:>12,}" for d, n in r["sites"]]
+    if r["orgs"]:
+        o += ["", "Organisations to notify (accounts):"] + [f"  {d:<34}{n:>12,}" for d, n in r["orgs"]]
     if r["columns"]:
         o += ["", "Columns:"] + [f"  {c['name'][:30]:<32}{c['type']:<14}{c['filled']:>4}% filled" for c in r["columns"]]
     if r["ioc_count"]:
         o += ["", f"IOCs: {r['ioc_count']:,} found, {r['ioc_known']:,} known to be bad or vulnerable"] + [f"  {x['score'] or 0:>3}  {x['kind']:<7} {x['value'][:90]}  seen {x['count']}x" for x in r["iocs"][:25] if x["id"]]
     if r["leak"] or r["ours"]:
         o += ["", f"Our accounts: {len(r['ours'])}" + ("" if r["watching"] else "  (no domains set: add yours in Settings)")]
-        o += [f"  {x['email']:<44}{TYPES[x['worst']]}" + (f"  for {', '.join(x['sites'])}" if x["sites"] else "") for x in r["ours"][:200]]
+        o += [f"  {x['email']:<44}{TYPES[x['worst']]}" + ("" if x["worst"] != "stealer" or x["passwords"] else ", password not readable") + (f", {x['weak']}" if x["weak"] else "") + (f"  for {', '.join(x['sites'])}" if x["sites"] else "") for x in r["ours"][:200]]
         if len(r["ours"]) > 200:
             o.append("  ... the full list is on the Exposure page")
     return "\n".join(o)

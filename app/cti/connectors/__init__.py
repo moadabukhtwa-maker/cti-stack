@@ -23,6 +23,8 @@ SOURCES = {
     "openphish": ("Phishing URLs (OpenPhish)", "Public feed on GitHub", "no", "Business use needs written consent", ""),
     "crtsh": ("New certificates for your domains", "crt.sh certificate transparency search", "ok", "Public logs", ""),
     "lookalikes": ("Lookalike domains", "Generates typos of your domains and checks DNS", "ok", "Built in", ""),
+    "surface": ("Your websites as seen by Shodan", "Shodan InternetDB per address; the Shodan API adds subdomains and products when a key is set", "ok", "InternetDB: internal use at an organisation is allowed, not in a product you sell", "SHODAN_API_KEY"),
+    "leakix": ("Leaks found on your websites (LeakIX)", "LeakIX API, one lookup per domain", "check", "Free account; free results come 15 days late", "LEAKIX_API_KEY"),
     "github_code": ("Leaked secrets on GitHub", "GitHub code search for your domains", "ok", "GitHub terms", "GITHUB_TOKEN"),
     "hibp": ("Breached accounts", "Have I Been Pwned domain search, verified domains only", "check", "Paid key for larger domains", "HIBP_API_KEY"),
     "circl_pdns": ("Passive DNS (CIRCL)", "CIRCL API for your domains", "check", "Partner account needed", "CIRCL_PDNS_USER"),
