@@ -1,8 +1,11 @@
 """CISA Known Exploited Vulnerabilities -> STIX Vulnerability."""
+import httpx
 from pycti import StixCoreRelationship, Vulnerability
-from ..common import Alert, Fetcher, Item, sco
+from ..common import Alert, Fetcher, Item, log, sco
 
 URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+# CISA keeps the same list on its own GitHub. Some networks cannot reach cisa.gov.
+MIRROR = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
 
 
 def normalize(v):
@@ -26,5 +29,10 @@ def normalize(v):
 
 
 async def collect(conf, ctx):
-    for v in (await Fetcher().get(conf.get("url", URL))).json()["vulnerabilities"]:
+    try:
+        d = (await Fetcher(retries=2).get(conf.get("url", URL))).json()
+    except (httpx.HTTPError, RuntimeError, ValueError) as e:
+        log.info("kev: %s did not answer (%s), using CISA's copy on GitHub", conf.get("url", URL), type(e).__name__)
+        d = (await Fetcher().get(MIRROR)).json()
+    for v in d["vulnerabilities"]:
         yield normalize(v)

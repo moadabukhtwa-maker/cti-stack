@@ -189,3 +189,22 @@ def test_enrichment_errors_are_plain(monkeypatch):
     def h(r): return httpx.Response(429) if "abuseipdb" in r.url.host else httpx.Response(200, json={"ports": [22], "hostnames": [], "tags": [], "vulns": []})
     d = asyncio.run(enrich.enrich(Db(), "ipv4", "8.8.8.8", httpx.AsyncClient(transport=httpx.MockTransport(h))))
     assert d[0]["facts"] == [["Open ports", "22"]] and d[1]["verdict"] == "error" and "limit" in d[1]["facts"][0][1]
+
+
+def test_kev_falls_back_to_the_copy_on_github(monkeypatch):
+    import asyncio
+    asked = []
+
+    class Fake:
+        def __init__(self, **k): pass
+
+        async def get(self, url):
+            asked.append(url)
+            if "cisa.gov/" in url:
+                raise RuntimeError("giving up")
+            return type("R", (), {"json": lambda s: {"vulnerabilities": [KEV]}})()
+    monkeypatch.setattr(kev, "Fetcher", Fake)
+
+    async def run():
+        return [i async for i in kev.collect({}, {})]
+    assert len(asyncio.run(run())) == 1 and asked[1] == kev.MIRROR

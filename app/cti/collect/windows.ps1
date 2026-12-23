@@ -34,7 +34,7 @@ Section 'winservices'
 foreach ($s in Get-WmiObject Win32_Service) { Row $s.Name $s.State $s.StartMode $s.PathName }
 Section 'wintasks'
 $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
-function Tasks($f) { foreach ($t in $f.GetTasks(1)) { foreach ($a in $t.Definition.Actions) { if ($a.Path) { Row (Unix ([datetime]$t.Definition.RegistrationInfo.Date)) $t.Path "$($a.Path) $($a.Arguments)" } } }; foreach ($x in $f.GetFolders(1)) { Tasks $x } }
+function Tasks($f) { foreach ($t in $f.GetTasks(1)) { foreach ($a in $t.Definition.Actions) { if ($a.Path) { Row (Unix ($t.Definition.RegistrationInfo.Date -as [datetime])) $t.Path "$($a.Path) $($a.Arguments)" } } }; foreach ($x in $f.GetFolders(1)) { Tasks $x } }
 Tasks $svc.GetFolder('\')
 Section 'winrun'
 foreach ($k in 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce', 'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon') {
@@ -53,8 +53,9 @@ Section 'hosts'
 Get-Content "$env:windir\System32\drivers\etc\hosts" | Where-Object { $_ -notmatch '^\s*(#|$)' } | ForEach-Object { Row $_ }
 
 Section 'events'
-function Events($log, $ids) { Get-WinEvent -FilterHashtable @{ LogName = $log; Id = $ids; StartTime = $since } -MaxEvents 200000 -Oldest }
-foreach ($e in Events 'Security' 4624, 4625, 4720, 4732, 4698, 1102) {
+function Events($log, $ids) { Get-WinEvent -FilterHashtable @{ LogName = $log; Id = $ids; StartTime = $since } -MaxEvents 100000 }
+# The rare events are asked for alone, so that a flood of wrong passwords cannot push them out. Newest first.
+foreach ($e in @(Events 'Security' 4720, 4732, 4698, 1102) + @(Events 'Security' 4624) + @(Events 'Security' 4625)) {
   $x = [xml]$e.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
   if ($e.Id -eq 4624 -and $d['LogonType'] -notin '3', '10') { continue }
   if ($e.Id -eq 4624 -and ($d['IpAddress'] -in '-', '::1', '127.0.0.1', $null)) { continue }
@@ -72,13 +73,16 @@ $roots = $roots | Where-Object { $_ -and (Test-Path $_) } | Sort-Object -Unique
 Section 'roots'; $roots | ForEach-Object { Row $_ }
 Section 'web'
 $risky = 'eval|Execute|assert|base64_decode|FromBase64String|gzinflate|shell_exec|passthru|system *\(|exec *\(|ProcessBuilder|defineClass|Process\.Start|ProcessStartInfo|Assembly\.Load|wscript\.shell'
-$n = 0
-foreach ($f in Get-ChildItem $roots -Recurse -Force -Include *.php, *.phtml, *.asp, *.aspx, *.ashx, *.asmx, *.asa, *.cer, *.jsp, *.jspx | Where-Object { -not $_.PSIsContainer -and $_.Length -lt 1MB -and $_.Length -gt 0 } | Sort-Object CreationTimeUtc -Descending -Unique) {
+$n = 0; $left = @(); $conf = '^(wp-)?(config|conf|conn|connect|connection|settings?|database|db|local|env|secrets?|credentials?|web\.config)'
+foreach ($f in Get-ChildItem $roots -Recurse -Force -Include *.php, *.phtml, *.asp, *.aspx, *.ashx, *.asmx, *.asa, *.cer, *.jsp, *.jspx | Where-Object { -not $_.PSIsContainer -and $_.Length -lt 1MB -and $_.Length -gt 0 } | Sort-Object FullName -Unique | Sort-Object CreationTimeUtc -Descending) {
   $born = @($f.CreationTimeUtc, $f.LastWriteTimeUtc) | Sort-Object | Select-Object -Last 1
   Row ([int64]($born - $epoch).TotalSeconds) ([int64]($f.LastWriteTimeUtc - $epoch).TotalSeconds) $f.Length '' $f.FullName
-  if ($n -lt 4000 -and $f.Name -notmatch '^(wp-config|config|configuration|settings|database)' -and ($born -gt $since.ToUniversalTime() -or (Select-String -LiteralPath $f.FullName -Pattern $risky -Quiet))) {
+  if ($f.Name -match $conf) { $left += $f.FullName; continue }
+  if ($n -lt 4000 -and ($born -gt $since.ToUniversalTime() -or (Select-String -LiteralPath $f.FullName -Pattern $risky -Quiet))) {
     $to = Join-Path "$dir\files" ($f.FullName -replace ':', ''); New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null; Copy-Item -LiteralPath $f.FullName $to; $n++ } }
-Section 'end'
+Section 'notcopied'; $left | Select-Object -First 200 | ForEach-Object { Row $_ }
+Section 'truncated'; if ($n -ge 4000) { Row 'more than 4000 scripts' }
+Get-ChildItem $logdirs -Recurse -Include *.log, *access_log* | Where-Object { $_.LastWriteTime -gt $since -and $_.Length -ge 500MB } | ForEach-Object { Row 'log over 500 MB' $_.FullName }
 $out.Close()
 Write-Host '  logs'
 foreach ($l in $logdirs | Sort-Object -Unique) { foreach ($f in Get-ChildItem $l -Recurse -Include u_ex*.log, *access*.log, *access_log* | Where-Object { $_.LastWriteTime -gt $since -and $_.Length -lt 500MB }) {

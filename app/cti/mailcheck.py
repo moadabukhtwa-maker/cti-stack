@@ -2,22 +2,16 @@
 
 The message is only read. No link is opened, no picture is loaded and no attachment is run or stored. The findings are signs for a person to check.
 """
-import asyncio, email, email.policy, hashlib, io, re, unicodedata, zipfile
+import email, email.policy, hashlib, io, re, unicodedata, zipfile
 from email.utils import getaddresses, parsedate_to_datetime
 from ipaddress import ip_address
 from urllib.parse import unquote, urlsplit
 
 import olefile
 from bs4 import BeautifulSoup
-from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .auth import S, need
-from .cert import owner_of, team
-from .common import load_config
-from .connectors.lookalikes import variants
+from .names import owner_of, variants
 
-api = APIRouter(prefix="/api")
-analyst = need("analyst")
 LIMIT = 40_000_000
 RUNS = set("exe scr com pif bat cmd ps1 psm1 vbs vbe js jse wsf wsh hta lnk msi msp msix appx cpl dll jar reg chm url iqy settingcontent-ms library-ms xll application gadget scf apk".split())
 DISK = set("iso img vhd vhdx udf".split())
@@ -62,6 +56,7 @@ TEXT = {  # key: (level, English, Arabic)
     "letters": ("mid", "Uses special letters that look normal, to slip past filters: {x}", "يستخدم حروفًا خاصة تشبه الحروف العادية لتجاوز الفلاتر: {x}"),
     "sender": ("mid", "The sender's address is not a real address: {x}", "عنوان المرسل ليس عنوانًا صحيحًا: {x}"),
     "cheap": ("low", "Uses a cheap web ending that is common in fraud: {x}", "يستخدم امتدادًا رخيصًا شائعًا في الاحتيال: {x}"),
+    "unproven": ("mid", "Claims to come from an organisation you protect, but nothing in the email proves it: {x}", "يدّعي أنه من جهة تحميها ولا يوجد في الرسالة ما يثبت ذلك: {x}"),
     "authfail": ("mid", "The receiving server could not confirm the sender: {x}", "لم يستطع الخادم المستقبل تأكيد هوية المرسل: {x}"),
     "display": ("mid", "The sender's name shows a different address or organisation: {x}", "اسم المرسل يعرض عنوانًا أو جهة مختلفة: {x}"),
     "reply": ("mid", "Replies go somewhere else: {x}", "الردود تذهب إلى عنوان آخر: {x}"),
@@ -231,8 +226,9 @@ class Mail:
         for f in s.find_all("form")[:50]:
             self.link(str(f.get("action") or ""), "form", where)
         for x in s.find_all("meta")[:50]:
-            if m := re.search(r"(?i)url=\s*['\"]?(\S+?)['\"]?$", str(x.get("content") or "")):
-                self.link(m[1], "opens by itself", where)
+            v = str(x.get("content") or "")[:2000]
+            if (at := v.lower().find("url=")) >= 0:
+                self.link(v[at + 4:].strip(" '\""), "opens by itself", where)
         secret = bool(s.find("input", {"type": re.compile("^password$", re.I)}))
         if where == "message":
             if secret:
@@ -299,7 +295,11 @@ class Mail:
                 if "[Content_Types].xml" in names:
                     for i in infos:
                         if i.filename.endswith(".rels") and i.file_size < 1_000_000:
-                            for kind, to in re.findall(r'Type="[^"]*/(attachedTemplate|oleObject|frame|hyperlink)"[^>]*?Target="(https?://[^"]+)"', z.read(i).decode("utf-8", "replace")):
+                            for tag in re.findall(r"<Relationship\b([^<>]{1,4000})", z.read(i).decode("utf-8", "replace"))[:5000]:
+                                kind, to = re.search(r'\bType="[^"]*/(attachedTemplate|oleObject|frame|hyperlink)"', tag), re.search(r'\bTarget="(https?://[^"]+)"', tag)
+                                if not kind or not to:
+                                    continue
+                                kind, to = kind[1], to[1]
                                 self.link(to.replace("&amp;", "&"), "", label)
                                 if kind != "hyperlink":
                                     self.add("template", f"{label}, {to}")
@@ -350,9 +350,14 @@ class Mail:
         if not got and (r := self.heads("Received-SPF")):
             got = {"spf": r[0].split()[0].lower()}
         bad = [f"{k.upper()} {got[k]}" for k in ("dmarc", "spf", "dkim") if got.get(k) in ("fail", "softfail", "permerror", "none") and not (k != "dmarc" and got.get("dmarc") == "pass")]
-        if mine(dom) and (got.get("dmarc") == "fail" or got.get("spf") in ("fail", "softfail") and got.get("dkim") != "pass"):
-            self.add("forged", f"{self.addr} ({', '.join(bad)})")
-        elif any(got.get(k) in ("fail", "softfail") for k in got) and bad:
+        # A pass only counts for the name that was checked: SPF for evil.example says nothing about the address the reader sees.
+        near_ok = lambda k, rx: got.get(k) == "pass" and (m := re.search(rx, auth, re.I)) and base(m[1].rpartition("@")[2].strip(".")) == base(dom)
+        proven = got.get("dmarc") == "pass" or near_ok("spf", r"smtp\.mailfrom=<?([\w.+=@-]+)") or near_ok("dkim", r"header\.(?:d|i)=([\w.@+-]+)")
+        failed = any(got.get(k) in ("fail", "softfail") for k in got)
+        if mine(dom):
+            if not proven:
+                self.add("forged" if failed else "unproven", f"{self.addr} ({', '.join(bad)})" if failed and bad else self.addr)
+        elif failed and bad:
             self.add("authfail", f"{self.addr} ({', '.join(bad)})")
         elif not got:
             self.add("noauth")
@@ -428,18 +433,20 @@ class Mail:
         order = {"high": 0, "mid": 1, "low": 2}
         self.found.sort(key=lambda f: order[f["level"]])
         n = [sum(f["level"] == k for f in self.found) for k in ("high", "mid", "low")]
-        verdict = "bad" if n[0] else "suspicious" if n[1] >= 2 or n[1] and n[2] >= 1 and any(f["key"] in HINTS for f in self.found) else "check" if n[1] or any(f["key"] in HINTS for f in self.found) else "clear"
+        verdict = "bad" if n[0] else "suspicious" if n[1] >= 2 or got and any(f["key"] == "unproven" for f in self.found) or n[1] and n[2] >= 1 and any(f["key"] in HINTS for f in self.found) else "check" if n[1] or any(f["key"] in HINTS for f in self.found) else "clear"
         try:
             sent = parsedate_to_datetime(self.head("Date")).isoformat() if self.head("Date") else None
         except (ValueError, TypeError, IndexError):
             sent = None
         named = {f["key"]: f for f in self.found}
         hot = {f["ref"] for f in self.found if f["ref"] and f["level"] != "low"}
+        whole = {f["ref"] for f in self.found if f["key"] in ("known", "lookalike", "puny", "iplink")}
         block = []
         for l in self.links.values():
             # A whole hosting service or a normal site is not something to block by name.
             if l["url"] in hot and not mine(l["host"]):
-                shared = l["base"] in SHORT or any(l["host"].endswith(x) for x in HOSTED)
+                # Only a name that is bad in itself is blocked as a whole. A trick link can go through google.com.
+                shared = l["url"] not in whole and l["host"] not in whole or l["base"] in SHORT or any(l["host"].endswith(x) for x in HOSTED)
                 block.append(["url", l["url"]] if shared else ["domain" if not re.fullmatch(r"[\d.]+", l["host"]) else "ipv4", l["host"]])
         if dom and dom not in FREE and not mine(dom) and "lookalike" in named and any(self.addr in f["x"] for f in self.found if f["key"] == "lookalike"):
             block.append(["domain", dom])
@@ -490,35 +497,3 @@ def warning(r, who, lang):
     t += ["", "What we ask you to do:", "1. Do not open the link or the attachment, and do not reply.", "2. Anyone who entered a password should change it now from a clean computer, end open sessions and turn on two-step sign-in.", "3. Anyone who opened the attachment should take the computer off the network and tell IT.", "4. Search your mail logs for similar messages and remove them."] if bad else []
     t += ["", "To block on mail and firewall:", *(f"- {hide(v)}" for _, v in r["block"][:20])] if bad and r["block"] else []
     return "\n".join(t + ["", "Contact:", *sign])
-
-
-@api.post("/mail")
-async def check(request: Request, u=Depends(analyst)):
-    """Body: the raw .eml or .msg file, or the pasted source of a message. Nothing of it is stored."""
-    raw = bytearray()
-    async for c in request.stream():
-        raw += c
-        if len(raw) > LIMIT:
-            raise HTTPException(413, "That email is over 40 MB.")
-    db = S["db"]
-    try:
-        m = await asyncio.to_thread(Mail, bytes(raw))
-    except (ValueError, RecursionError) as e:
-        raise HTTPException(400, str(e) if isinstance(e, ValueError) else "The email is nested too deeply.")
-    except Exception:
-        raise HTTPException(400, "Could not read this email. It may be damaged.")
-    owned = {r["domain"]: r["name"] for r in await db.q("SELECT d.domain,o.name FROM org_domains d JOIN orgs o ON o.id=d.org_id WHERE o.active")}
-    try:
-        conf = load_config()
-    except OSError:
-        conf = {}
-    for d in await db.domains(conf):
-        owned.setdefault(d, "your own domain")
-    names = list(dict.fromkeys([*(x for l in m.links.values() for x in (l["url"], l["host"])), *(f["sha256"] for f in m.files), *(p["ip"] for p in m.path() if p["ip"])]))[:3000]
-    known = {x["name"]: x["score"] for x in await db.q("SELECT name,ioc_score(data,event_date) AS score FROM stix_objects o WHERE type='indicator' AND name=ANY(%s) AND ioc_score(data,event_date)>=30 "
-                                                       "AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.object_id=o.id AND v.verdict='false_positive')", (names,))} if names else {}
-    r = await asyncio.to_thread(m.judge, owned, known)
-    who = await team(db)
-    r["text"] = {k: warning(r, who, k) for k in ("ar", "en")}
-    await db.audit(u["username"], "checked an email", f"{r['verdict']}, {len(r['findings'])} findings")
-    return r

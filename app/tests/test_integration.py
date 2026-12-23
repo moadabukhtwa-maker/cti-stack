@@ -593,6 +593,9 @@ def test_hacked_server_flow():
         assert send(raw[:len(raw) // 2]).status_code == 400 and send(raw, org="999").status_code == 400
         assert t.post("/api/check", json={"id": i, "text_en": "Edited"}).status_code == 200 and t.post("/api/check", json={"id": i, "status": "reported"}).status_code == 200
         d = t.get(f"/api/check?id={i}").json(); assert d["text"]["en"] == "Edited" and d["status"] == "reported"
+        assert t.post("/api/check", json={"id": i, "text_en": "Later"}).status_code == 400 and t.post("/api/check", json={"id": i, "org": ""}).status_code == 400     # what was reported stays
+        assert t.post("/api/check", json={"id": j, "text_en": "To Uni"}).status_code == 200 and t.post("/api/check", json={"id": j, "org": org}).status_code == 200
+        assert t.get(f"/api/check?id={j}").json()["text"]["en"] != "To Uni" and send(raw, org="abc").status_code == 400 and t.post("/api/checks", content=b"[]\nx").status_code == 400
         case = t.post("/api/check", json={"id": i, "case": True}).json()["case"]
         assert "What most likely happened" in t.get(f"/api/case?id={case}").json()["summary"]
         assert len(t.get("/api/checks").json()) == 2 and t.post("/api/check", json={"id": j, "remove": True}).status_code == 200 and len(t.get("/api/checks").json()) == 1
@@ -621,3 +624,10 @@ def test_phishing_email_page():
         r = t.post("/api/mail", content=make("Bank One <a@bank-0ne.example>")).json()
         assert r["verdict"] == "bad" and r["imitates"] == ["Bank One"] and "TLP:GREEN" in r["text"]["en"]
         assert t.post("/api/mail", content=b"hello").status_code == 400 and t.post("/api/mail", content=make(files=[("a.bin", b"x" * 3_000_000)])).status_code == 200
+
+
+def test_an_organisation_sees_only_its_own_websites():
+    from cti.cert import split
+    a = {"email": "x@gov.example", "sites": ["mail.gov.example", "my.bank.example", "clinic.example"]}
+    r = split([a], {"gov.example": 1, "bank.example": 2, "clinic.example": 3})
+    assert r[1][0]["sites"] == ["mail.gov.example"] and r[2][0]["sites"] == ["my.bank.example"] and r[3][0]["sites"] == ["clinic.example"]

@@ -134,3 +134,50 @@ def test_scripts_only_read():
         assert not any(line.strip().startswith(bad) for line in sh.splitlines())
     for bad in ("Invoke-WebRequest", "Set-ItemProperty", "Stop-Process", "Stop-Service"):
         assert bad not in ps
+
+
+def test_linux_script_survives_hostile_names(tmp_path):
+    """A file name must never run as a command. The parts that build lines from names are run here on traps."""
+    import subprocess
+    sh = (Path(hostcheck.__file__).parent / "collect" / "linux.sh").read_text()
+    assert 'sed "s#' not in sh and "{4}/,\"\"" not in sh
+    helpers = sh[sh.index("NL='"):sh.index("mask() {")]
+    trap = tmp_path / ".a#;e touch PWN;#$(touch PWN)\n### meta"
+    trap.write_text("line\n")
+    (tmp_path / "link").symlink_to("/etc/passwd")
+    out = subprocess.run(["sh", "-c", helpers + 'cat "$1" | pre "$1"; ok "$1" && echo inside; ok "$2" || echo outside', "x", str(trap), str(tmp_path / "link")], cwd=tmp_path, capture_output=True, text=True).stdout
+    assert not (tmp_path / "PWN").exists() and out.count("\n") == 2 and "inside" not in out and "outside" in out
+    mask = next(x for x in sh.splitlines() if x.startswith("mask()"))
+    secret = "sshpass -p S1x a\ncurl -u adm:S1x b\nredis-cli -a S1x\nmysql -pS1x\nx --password 'S1x S1x'\nhttps://u:S1x@h\n"
+    out = subprocess.run(["sh", "-c", mask + "; mask"], input=secret, capture_output=True, text=True).stdout
+    assert "S1x" not in out and "sshpass" in out
+
+
+def test_evidence_cannot_hide_or_stop_the_check():
+    shell = "<?php sys" + "tem($_GET['c']);"
+    assert "shell_file" in keys(check([("files/www/a.php", "#CTI-CHECK 1 linux\n" + shell)]))                      # a web shell posing as our report
+    assert "shell_file" in keys(check([("files/www/a.php", "<?php /*" + "x" * 700_000 + "*/ ?>" + shell)]))          # hidden behind a long comment
+    c = Check(); c.one("files/a.asp", io.BytesIO(("<%ev" + 'al request("x")%>').encode("utf-16")), 1); assert "shell_file" in keys(c.finish())
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w:gz") as t:
+        for n, d in (("files/bad.php", b"\x1f\x8bjunk"), ("logs/x.gz", b"\x1f\x8bjunk"), ("files/a.php", shell.encode())):
+            i = tarfile.TarInfo(n); i.size = len(d); t.addfile(i, io.BytesIO(d))
+    b.seek(0); c = Check(); c.read(b); r = c.finish()
+    assert "shell_file" in keys(r) and ["no", "time"] in r["seen"]                                                  # one damaged file does not stop the rest, and it is said
+
+
+def test_impossible_times():
+    ev = [f"4625|0|5.5.5.5|admin|3|" for _ in range(30)] + ["1102|999999999999||||", "4720|5||x||"]
+    r = check([("report.txt", report("windows", events="\n".join(ev)))])
+    assert letter(r, "H", {}, {}, "amber", "ar") and "cleared" in keys(r)
+    letter(check([("report.txt", "#CTI-CHECK 1 linux\n### meta\nnow=99999999999\ndays=1\n### users\nx:x:0:0:::\n")]), "H", {}, {}, "amber", "en")
+
+
+def test_order_of_the_logs_does_not_matter():
+    a, t = "5.5.5.5", NOW - DAY
+    old = "\n".join(ssh(t + i, f"Failed password for deploy from {a} port 1 ssh2") for i in range(40)); new = ssh(t + 90, f"Accepted password for deploy from {a} port 1 ssh2")
+    early = ssh(t - 9 * DAY, f"Accepted password for deploy from {a} port 1 ssh2")
+    rep = ("report.txt", report())
+    for files in ([("a", old), ("b", new)], [("b", new), ("a", old)]):
+        assert "guess_ok" in keys(check([rep, *files]))
+    assert "guess_ok" not in keys(check([rep, ("a", old), ("b", early)]))

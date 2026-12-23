@@ -98,3 +98,18 @@ def test_broken_and_hostile_mail():
 
 def test_every_text_has_two_languages():
     assert all(len(v) == 3 and v[0] in ("high", "mid", "low") and "{x}" in v[1] and "{x}" in v[2] for v in TEXT.values())
+
+
+def test_a_pass_for_another_name_proves_nothing():
+    f = "Dean <dean@uni-one.example>"
+    r = judge(make(f, Authentication_Results="mx; spf=pass smtp.mailfrom=evil.test; dkim=none; dmarc=none"))
+    assert "unproven" in keys(r) and r["verdict"] == "suspicious"
+    assert "forged" in keys(judge(make(f, Authentication_Results="mx; spf=softfail smtp.mailfrom=evil.test; dkim=pass header.d=evil.test")))
+    for ok in ("mx; dmarc=pass", "mx; spf=pass smtp.mailfrom=x@mail.uni-one.example; dmarc=none", "mx; spf=none; dkim=pass header.i=@uni-one.example"):
+        assert not {"forged", "unproven", "authfail"} & keys(judge(make(f, Authentication_Results=ok)))
+
+
+def test_big_shared_sites_are_not_blocked_by_name():
+    u = "https://www.google.com/url?q=https://evil.test"
+    r = judge(make(html=f'<a href="{u}">https://uni-one.example</a>', **GOOD))
+    assert ["url", u] in r["block"] and not any(k == "domain" for k, _ in r["block"])

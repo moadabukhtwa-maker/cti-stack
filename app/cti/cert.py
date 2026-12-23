@@ -11,6 +11,7 @@ from fastapi.responses import Response
 
 from .auth import S, need
 from .common import Alert, in_scope
+from .names import owner_of
 
 api = APIRouter(prefix="/api")
 viewer, analyst, admin = need("viewer"), need("analyst"), need("admin")
@@ -22,16 +23,6 @@ DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
 HEADER = {"name", "organisation", "organization", "الجهة", "الاسم", "اسم الجهة"}
 
 
-def owner_of(host, owners):
-    """The organisation with the most specific registered domain that holds this host. owners = {domain: org id}"""
-    host = (host or "").lower().strip(".")
-    while "." in host:
-        if host in owners:
-            return owners[host]
-        host = host.partition(".")[2]
-    return None
-
-
 def split(accounts, owners):
     """{org id: [account]}: an account goes to the owner of the website and to the owner of its mail domain, if they differ."""
     out = {}
@@ -41,7 +32,8 @@ def split(accounts, owners):
             ids[owner_of(a["email"].rsplit("@", 1)[1], owners)] = "staff"
         for i, why in ids.items():
             if i is not None:
-                out.setdefault(i, []).append({**a, "why": why})
+                # Each organisation sees only its own websites. That someone also uses a bank or a clinic is not its business.
+                out.setdefault(i, []).append({**a, "why": why, "sites": [s for s in a["sites"] if owner_of(s, owners) == i]})
     return out
 
 

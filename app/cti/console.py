@@ -17,7 +17,6 @@ from .extract import iocs
 from .files import Analyser, report, unzip
 from .cert import api as cert_api
 from .incidents import api as incidents_api
-from .mailcheck import api as mail_api
 from .feeds import COLLECTIONS, feeds, taxii
 from .intel import brief, brief_text, match_stack
 
@@ -42,7 +41,6 @@ app.include_router(feeds)
 app.include_router(taxii)
 app.include_router(cert_api)
 app.include_router(incidents_api)
-app.include_router(mail_api)
 
 
 @app.middleware("http")

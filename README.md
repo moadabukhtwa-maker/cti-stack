@@ -278,6 +278,8 @@ On **Phishing email**, drop the reported message as an .eml or .msg file (up to 
 
 Measured on public collections: 79% of 2,500 real phishing emails were flagged for a look (38% as suspicious or worse), and 94% of 2,500 normal emails were left alone. The normal ones are from 2002, so expect different numbers on your own mail. "No clear signs" does not mean safe. QR codes in pictures are not read.
 
+Uploaded evidence and emails are read in a separate process with limits on time and memory and no access to keys, so a file made to block the desk only stops itself.
+
 ## Sharing with the team
 
 `share-with-team.bat` or `./lite team` serves HTTPS on port 8443. Browsers warn once because the certificate is your own. Use it only on a trusted network or over your VPN, never open to the internet.

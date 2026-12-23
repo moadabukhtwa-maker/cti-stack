@@ -3,7 +3,7 @@
 It finds web shells, back doors, password guessing and attacks in web logs, links them by address and time, and orders them into the likely path of the attack.
 Everything is read as text. Nothing from the evidence is run, opened or written to disk. The findings are signs for a person to check.
 """
-import gzip, io, posixpath, re, tarfile, time, zipfile, zlib
+import gzip, io, posixpath, re, signal, tarfile, threading, time, zipfile, zlib
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -11,6 +11,8 @@ from urllib.parse import unquote_plus
 
 LIMIT = 5_000_000_000
 BUDGET = 180
+EACH = 4                             # seconds for one script. A file that needs longer was made to block us
+PIECE = 300_000                      # how much of the start and of the end of a script is read
 STAGES = ("probe", "entry", "foothold", "stay", "data", "hide")
 MONTH = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
 
@@ -77,12 +79,12 @@ FIX = {
 REQ = r"\$_(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)\b|php://input|getallheaders\s*\("
 RUN = r"\b(?:eval|assert|system|shell_exec|passthru|exec|popen|proc_open|pcntl_exec|create_function|call_user_func(?:_array)?|array_map|array_filter|usort|include|require)"
 SHELLS = [(re.compile(p, re.I | re.S), high, why) for p, high, why in (
-    (r"\b(?:eval|assert|system|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\(\s*(?:@|\(string\)|trim\s*\(|stripslashes\s*\(|base64_decode\s*\(|urldecode\s*\(|str_rot13\s*\(|gzinflate\s*\(|\s)*(?:" + REQ + ")", 1, "runs whatever a visitor sends"),
+    (r"\b(?:eval|assert|system|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\((?:[@\s]|\(string\)|(?:trim|stripslashes|base64_decode|urldecode|str_rot13|gzinflate)\s*\()*(?:" + REQ + ")", 1, "runs whatever a visitor sends"),
     (r"(?<![>\w:$])exec\s*\(\s*@?\s*\$_(?:GET|POST|REQUEST|COOKIE)\b", 1, "runs whatever a visitor sends"),
     (r"(?:=|\becho|\bprint|\breturn|\(|;|<\?(?:php|=)?)\s*`[^`\n]{0,80}\$_(?:GET|POST|REQUEST|COOKIE)\b[^`\n]{0,80}`", 1, "runs whatever a visitor sends"),
     (r"\$_(?:GET|POST|REQUEST|COOKIE)\s*[\[{][^\]}]{1,60}[\]}]\s*\(", 1, "calls any function a visitor names"),
-    (r"\$(\w{1,40})\s*=\s*(?:@|trim\s*\(|base64_decode\s*\(|\s)*\$_(?:GET|POST|REQUEST|COOKIE)\b[^;]{0,80};.{0,1500}?\b(?:eval|assert|shell_exec|passthru|popen|proc_open|(?<![>\w:])system|(?<![>\w:$])exec)\s*\(\s*@?[\"']?\s*\$\1\b", 1, "runs whatever a visitor sends"),
-    (r"\b(?:eval|assert)\s*\(\s*(?:@|\s)*(?:gzinflate|gzuncompress|gzdecode|str_rot13|base64_decode|strrev|convert_uudecode)\s*\(", 1, "runs hidden, encoded code"),
+    (r"\$(\w{1,40})\s*=(?:[@\s]|(?:trim|base64_decode)\s*\()*\$_(?:GET|POST|REQUEST|COOKIE)\b[^;]{0,80};.{0,1500}?\b(?:eval|assert|shell_exec|passthru|popen|proc_open|(?<![>\w:])system|(?<![>\w:$])exec)\s*\(\s*@?[\"']?\s*\$\1\b", 1, "runs whatever a visitor sends"),
+    (r"\b(?:eval|assert)\s*\([@\s]*(?:gzinflate|gzuncompress|gzdecode|str_rot13|base64_decode|strrev|convert_uudecode)\s*\(", 1, "runs hidden, encoded code"),
     (r"preg_replace\s*\(\s*([\"'])(.)[^\"'\n]{0,200}\2[imsxu]*e[imsxu]*\1\s*,[^;]{0,200}(?:" + REQ + ")", 1, "runs whatever a visitor sends"),
     (r"php://input.{0,1500}(?:openssl_decrypt|\^\s*\$\w+).{0,1500}\beval\s*\(", 1, "encrypted remote control"),
     (r"(?:base64_decode|\^\s*\$\w+).{0,800}\$_SESSION\s*\[.{0,800}(?:\beval\s*\(|create_function)", 1, "encrypted remote control"),
@@ -171,6 +173,36 @@ def public(ip):
         return False
 
 
+class Slow(Exception):
+    pass
+
+
+class limit:
+    """Stops a search that takes too long. Works in the worker, where the check runs in the main thread."""
+    def __init__(self, seconds):
+        self.on, self.seconds = threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer"), seconds
+
+    def __enter__(self):
+        if self.on:
+            def stop(*_):
+                raise Slow
+            self.old = signal.signal(signal.SIGALRM, stop)
+            signal.setitimer(signal.ITIMER_REAL, self.seconds)
+
+    def __exit__(self, *_):
+        if self.on:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.old)
+
+
+class SafeTar(tarfile.TarInfo):
+    """The long-name records of a tar are loaded whole, so a tiny upload could ask for gigabytes."""
+    def _proc_member(self, tar):
+        if self.type in (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE) and self.size > 100_000:
+            raise ValueError("The archive is damaged or was made to block the check.")
+        return super()._proc_member(tar)
+
+
 class Reader(io.RawIOBase):
     """Counts what comes out of an archive, so that a small file cannot unpack without end."""
     def __init__(self, f, total):
@@ -231,7 +263,7 @@ class Check:
         if head[:2] == b"\x1f\x8b":
             f = io.BufferedReader(Reader(gzip.GzipFile(fileobj=f), self.total), 1 << 16)
         if f.peek(512)[257:262] == b"ustar":
-            with tarfile.open(fileobj=f, mode="r|") as t:
+            with tarfile.open(fileobj=f, mode="r|", tarinfo=SafeTar) as t:
                 for m in t:
                     if m.isfile() and (g := t.extractfile(m)):
                         self.member(m.name, g, m.mtime)
@@ -250,6 +282,19 @@ class Check:
                     self.member(i.filename.replace("\\", "/"), io.BufferedReader(Reader(g, self.total), 1 << 16), None)
 
     def member(self, name, f, mtime):
+        """One damaged or hostile file must not stop the rest from being read."""
+        try:
+            self.one(name, f, mtime)
+        except (OSError, EOFError, zlib.error, zipfile.BadZipFile):
+            if not name:
+                raise
+            self.count["damaged"] += 1
+        except ValueError:
+            if not name or self.total[0] > LIMIT or self.members > 200_000:
+                raise
+            self.count["damaged"] += 1
+
+    def one(self, name, f, mtime):
         self.members += 1
         if self.members > 200_000:
             raise ValueError("The archive holds more than 200,000 files.")
@@ -258,17 +303,24 @@ class Check:
             return
         if not hasattr(f, "peek"):
             f = io.BufferedReader(f, 1 << 16)
-        if low.endswith(".gz") or f.peek(2)[:2] == b"\x1f\x8b":
+        if low.endswith(".gz") or not name and f.peek(2)[:2] == b"\x1f\x8b":
             f = io.BufferedReader(Reader(gzip.GzipFile(fileobj=f), self.total), 1 << 16)
         head = f.peek(4096)[:4096]
-        if head.startswith(b"#CTI-CHECK"):
+        # Only our own report, at the top of the archive. A web shell that starts with the same words is still a web shell.
+        if head.startswith(b"#CTI-CHECK") and re.fullmatch(r"(?:\./)?(?:server-check[^/]*/)?report\.txt|", low):
             return self.report(f)
         if CODE.search(low) or PICTURE.search(low) and re.search(rb"<\?php|<%@|<%\s*eval", head, re.I) or low.endswith((".htaccess", ".user.ini")):
             if self.spent > BUDGET:
                 self.count["skipped"] += 1
                 return
             t = time.monotonic()
-            self.script(name, f.read(2_000_000).decode("utf-8", "replace"), mtime)
+            raw = f.read(2_000_000)
+            code = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+            try:
+                with limit(EACH):
+                    self.script(name, raw.decode(code, "replace"), mtime)
+            except Slow:
+                self.add("shell_maybe", f"/{re.sub(r'^files/', '', name)} (made so that checking it never ends)", mtime)
             self.spent += time.monotonic() - t
             return
         if b"\0" in head[:1024]:
@@ -298,7 +350,10 @@ class Check:
             if m and "wordfence" not in m[0].lower():
                 self.add("webconf", f"{path}: {m[0].strip()}", at)
             return
-        body = body[:600_000]
+        cut = len(body) > 2 * PIECE
+        if cut:
+            body = body[:PIECE] + "\n" + body[-PIECE:]
+        body = re.sub(r"[ \t\r\n]{9,}", " ", body)         # long runs of blanks only serve to slow a search down
         if body.count("\\x") > 5 or body.count("\\u00") > 5:       # escapes that hide the words we look for
             body = re.sub(r"\\+(?:x|u+00)([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), body)
         plain = re.sub(r"/\*.*?\*/", "", body, flags=re.S) if body.count("/*") < 3000 else body
@@ -331,6 +386,8 @@ class Check:
             self.add("shell_file" if high else "shell_maybe", f"{path} ({why})", at, evidence=plain[max(0, m.start() - 20):m.start() + 160])
             self.shells[base] = (path, at, high)
             return
+        if cut:
+            self.add("shell_maybe", f"{path} (very large, only its start and end were read)", at)
         if PICTURE.search(base):
             self.add("shell_maybe", f"{path} (program code inside a picture or text file)", at)
             self.shells[base] = (path, at, 0)
@@ -465,15 +522,15 @@ class Check:
         if x is None:
             if len(self.fails) > 100_000:
                 return
-            x = self.fails[ip] = {"n": 0, "first": t, "last": t, "users": set()}
+            x = self.fails[ip] = {"n": 0, "first": t, "last": t, "users": set(), "times": []}
+        if len(x["times"]) < 3000:
+            x["times"].append(t)
         x["n"] += 1; x["first"] = min(x["first"], t); x["last"] = max(x["last"], t)
         if len(x["users"]) < 200:
             x["users"].add(user)
 
     def signed_in(self, ip, t, user, how, via):
-        x = self.accepted.setdefault((ip, user, how, via), {"n": 0, "first": t, "last": t, "before": 0})
-        if not x["n"] or t < x["first"]:
-            x["before"] = self.fails.get(ip, {}).get("n", 0)
+        x = self.accepted.setdefault((ip, user, how, via), {"n": 0, "first": t, "last": t})
         x["n"] += 1; x["first"] = min(x["first"], t); x["last"] = max(x["last"], t)
 
     # ---- the report of our collection script ----
@@ -481,6 +538,11 @@ class Check:
         part, kids, procs = "", [], {}
         recent = lambda t: int(self.meta.get("now", 0)) - t < 86400 * int(self.meta.get("days", 30))
         num = lambda v: int(float(v)) if re.fullmatch(r"\d{1,12}(?:\.\d+)?", v) else 0
+
+        def stamp(v):
+            """A time that can be true, or 0."""
+            t = num(v)
+            return t if 946_684_800 <= t <= (int(self.meta.get("now", 0)) or time.time()) + 2 * 86400 else 0
         for line in self.rows(f):
             if line.startswith("### "):
                 part = line[4:].strip(); self.sections.add(part)
@@ -490,7 +552,11 @@ class Check:
             v = line.split("|")
             if part == "meta":
                 k, _, x = line.partition("=")
+                if k not in ("host", "os", "kernel", "now", "tz", "uid", "days"):
+                    continue
                 self.meta[k] = clean(x, 120)
+                if k == "now" and not (re.fullmatch(r"\d{9,10}", self.meta[k]) and 946_684_800 < int(self.meta[k]) < time.time() + 400 * 86400):
+                    self.meta[k] = str(int(time.time()))
                 if k in ("now", "days", "uid") and not re.fullmatch(r"\d{1,11}", self.meta[k]):
                     self.meta[k] = "0"
             elif part == "users":
@@ -502,7 +568,7 @@ class Check:
             elif part == "sudo" and "NOPASSWD" in line and re.search(r"NOPASSWD:\s*ALL", line):
                 self.add("nopasswd", line)
             elif part == "keys" and len(v) >= 3:
-                t, path, key = num(v[0]), v[1], "|".join(v[2:])
+                t, path, key = stamp(v[0]), v[1], "|".join(v[2:])
                 if recent(t) or "command=" in key:
                     self.add("keycmd", f"{path}: {key}", t)
                 elif path.startswith("/root/"):
@@ -511,9 +577,13 @@ class Check:
                 cmd = "|".join(v[2:])
                 if MINER.search(cmd) or TUNNEL.search(cmd) and part != "units" or BADCMD.search(cmd) or re.search(r"LD_PRELOAD=|PROMPT_COMMAND=.*(?:curl|wget|nc |/tmp)", cmd):
                     if not re.search(r"systemd-tmpfiles|/tmp/\.X|find /tmp|tmpreaper|sess_", cmd):
-                        self.add({"cron": "job", "units": "service", "startup": "startup"}[part], f"{v[1]}: {cmd}", num(v[0]))
+                        self.add({"cron": "job", "units": "service", "startup": "startup"}[part], f"{v[1]}: {cmd}", stamp(v[0]))
             elif part == "preload":
                 self.add("preload", line)
+            elif part in ("ps", "winps") and len(kids) >= 20_000 or part == "web" and len(self.ctime) >= 40_000:
+                self.count["cut"] += 1
+            elif part in ("truncated", "notcopied"):
+                self.count[part] += 1
             elif part == "ps":
                 p = line.split(None, 5)
                 if len(p) == 6 and p[0].isdigit():
@@ -531,24 +601,26 @@ class Check:
                 if not re.search(r"/(?:\.X\d|\.ICE|\.font-unix|systemd-|snap|npm-|pip-|go-build)", v[3]):
                     # Unpacked software has programs deep inside. Attackers drop theirs at the top.
                     if re.fullmatch(r"/(?:tmp|var/tmp|dev/shm|run/user/\d+)/(?:\.[^/]*/)*[^/]+", v[3]):
-                        self.add("tmpfile", f"{v[3]} ({v[2]})", num(v[0]))
+                        self.add("tmpfile", f"{v[3]} ({v[2]})", stamp(v[0]))
             elif part == "suid" and len(v) >= 2:
                 if posixpath.basename(v[1]) in GTFO or re.match(r"/(?:tmp|var/tmp|dev/shm|home|var/www|opt/[^/]+$)", v[1]):
-                    self.add("suid", v[1], num(v[0]))
+                    self.add("suid", v[1], stamp(v[0]))
             elif part == "hosts" and re.search(r"virustotal|kaspersky|symantec|mcafee|eset|avast|windowsupdate|update\.microsoft|debian\.org|ubuntu\.com|centos\.org", line, re.I):
                 self.add("hostsfile", line)
             elif part == "history" and len(v) >= 3:
                 cmd = "|".join(v[2:])
                 if REVERSE.search(cmd) or MINER.search(cmd) or TUNNEL.search(cmd) or re.search(r"history +-c|rm .*(?:/var/log|bash_history)|(?:curl|wget)[^|;]*\|[^|]*\b(?:ba)?sh\b|chattr +\+i|ld\.so\.preload", cmd):
                     self.add("history", f"{v[1]}: {cmd}")
+            elif part == "oddnames":
+                self.add("shell_maybe", f"{line} (file name with a line break, made to hide it)")
             elif part == "verify":
                 self.add("changed", line.split()[-1])
             elif part == "logfiles" and len(v) >= 4:
                 if v[3] == "/dev/null" or v[0] == "0" and re.search(r"wtmp|auth\.log|secure", v[2]):
-                    self.add("emptylog", v[2] + (" goes to /dev/null" if v[3] else ""), num(v[1]))
+                    self.add("emptylog", v[2] + (" goes to /dev/null" if v[3] else ""), stamp(v[1]))
             elif part == "web" and len(v) >= 5:
-                self.ctime["/" + "|".join(v[4:]).replace("\\", "/").lstrip("/")] = num(v[0])
-                self.ctime["|".join(v[4:]).replace("\\", "/")] = num(v[0])
+                self.ctime["/" + "|".join(v[4:]).replace("\\", "/").lstrip("/")] = stamp(v[0])
+                self.ctime["|".join(v[4:]).replace("\\", "/")] = stamp(v[0])
             # Windows
             elif part == "winservices" and len(v) >= 4:
                 cmd = "|".join(v[3:])
@@ -558,7 +630,7 @@ class Check:
             elif part == "wintasks" and len(v) >= 3:
                 cmd = "|".join(v[2:])
                 if BADCMD.search(cmd) or MINER.search(cmd) or TUNNEL.search(cmd):
-                    self.add("job", f"{v[1]}: {cmd}", num(v[0]))
+                    self.add("job", f"{v[1]}: {cmd}", stamp(v[0]))
             elif part == "winrun" and len(v) >= 3:
                 cmd = "|".join(v[2:])
                 if v[0] == "IFEO":
@@ -568,9 +640,9 @@ class Check:
             elif part == "winwmi" and "SCM Event Log" not in line and "BVTConsumer" not in line:
                 self.add("wmi", line)
             elif part == "defender" and len(v) >= 3:
-                self.add("av" if v[0] == "found" else "avoff", "|".join(v[2:]), num(v[1]))
+                self.add("av" if v[0] == "found" else "avoff", "|".join(v[2:]), stamp(v[1]))
             elif part == "events" and len(v) >= 6:
-                self.event(v[0], num(v[1]), v[2].removeprefix("::ffff:"), v[3], v[4], "|".join(v[5:]))
+                self.event(v[0], stamp(v[1]), v[2].removeprefix("::ffff:"), v[3], v[4], "|".join(v[5:]))
         by = {k[0]: k for k in kids}
         for k in kids:
             cmd, exe = k[5], k[6] if len(k) > 6 else k[5]
@@ -591,6 +663,7 @@ class Check:
         del by
 
     def event(self, i, t, ip, user, kind, extra):
+        t = t or int(self.meta.get("now", 0)) or int(time.time())
         if i in ("4624", "4625"):
             self.auth_lines += 1
             self.auth_first, self.auth_last = min(self.auth_first or t, t), max(self.auth_last or t, t)
@@ -647,6 +720,11 @@ class Check:
                 if self.count["guess_ips"] <= 10:
                     self.add("guess", f"sign-in to the server, {x['n']} attempts on {len(x['users'])} accounts from {ip}", x["first"], [ip])
         for (ip, user, how, via), x in self.accepted.items():
+            # Logs come in any order, so the wrong attempts are counted by their time.
+            times = self.fails.get(ip, {}).get("times", [])
+            x["before"] = sum(t <= x["last"] for t in times)
+            if x["before"] == len(times):
+                x["before"] = self.fails.get(ip, {}).get("n", 0)
             who = f"{user} from {ip} over {via}, {x['n']} times"
             if self.fails.get(ip, {}).get("n", 0) >= 10 and x["before"] >= 10:
                 self.add("guess_ok", f"{who}, after {x['before']} wrong attempts", x["first"], [ip])
@@ -695,7 +773,7 @@ class Check:
         for ip, x in self.fails.items():
             if x["n"] >= 20:
                 bad[ip] += min(x["n"], 900)
-        attackers = [{"ip": ip, "did": sorted({f["key"] for f in out if ip in f["ips"]}), "first": int(min(t for t in (self.attack_ips.get(ip, {}).get("first"), self.fails.get(ip, {}).get("first"), *(f["at"] for f in out if ip in f["ips"])) if t) or 0) if any(ip in f["ips"] and f["at"] for f in out) or ip in self.attack_ips or ip in self.fails else None,
+        attackers = [{"ip": ip, "did": sorted({f["key"] for f in out if ip in f["ips"]}), "first": int(min((t for t in (self.attack_ips.get(ip, {}).get("first"), self.fails.get(ip, {}).get("first"), *(f["at"] for f in out if ip in f["ips"])) if t), default=0)) if any(ip in f["ips"] and f["at"] for f in out) or ip in self.attack_ips or ip in self.fails else None,
                       "last": int(max(self.attack_ips.get(ip, {}).get("last", 0), self.fails.get(ip, {}).get("last", 0), *(f.get("last") or 0 for f in out if ip in f["ips"]), 0)) or None, "requests": self.ips.get(ip, 0), "wrong": self.fails.get(ip, {}).get("n", 0), "score": known.get(ip)} for ip, _ in bad.most_common(100) if not behind and ip not in ("127.0.0.1", "::1")]
         out.sort(key=lambda f: (order[f["level"]], STAGES.index(f["stage"]), f["at"] or 9e12))
         return {"verdict": verdict, "findings": out, "path": self.path(out), "attackers": attackers, "hidden": {k: n - 60 for k, n in self.count.items() if k in TEXT and n > 60},
@@ -753,8 +831,10 @@ class Check:
             s.append(["no", "root"])
         if behind:
             s.append(["no", "proxy"])
-        if self.count["skipped"]:
+        if self.count["skipped"] or self.count["damaged"] or self.count["truncated"] or self.count["cut"]:
             s.append(["no", "time"])
+        if self.count["notcopied"]:
+            s.append(["no", "config"])
         return s
 
 
@@ -772,7 +852,7 @@ ARABIC = [(re.compile(a), b) for a, b in (
     (r"\((?:runs whatever a visitor sends|runs commands from a request|runs system commands|calls any function a visitor names|calls a hidden function on what a visitor sends|runs code through a text replace|runs system commands through the database)\)$", "(تنفذ أوامر يرسلها الزائر)"),
     (r"\((?:encrypted remote control|loads code sent by a visitor|runs hidden, encoded code|hidden, encoded code|hidden code|large block of encoded code|almost all of it is encoded)\)$", "(كود مخفي أو مشفّر)"),
     (r"\((?:manages files on the server|writes files on the server|writes any file a visitor sends|small page that accepts any upload)\)$", "(تتحكم في ملفات الخادم)"),
-    (r"\((?:names a known web shell|calls code named by a visitor|runs any database command|runs system commands in several ways|very small page that hides what it does with a visitor's input|program code inside a picture or text file)\)$", "(سلوك مشبوه)"))]
+    (r"\((?:names a known web shell|calls code named by a visitor|runs any database command|file name with a line break, made to hide it|made so that checking it never ends|very large, only its start and end were read|runs system commands in several ways|very small page that hides what it does with a visitor's input|program code inside a picture or text file)\)$", "(سلوك مشبوه)"))]
 
 
 def say(f, lang="en"):
@@ -818,7 +898,7 @@ def letter(r, ref, org, who, tlp, lang):
         t += ["عناوين المهاجمين:" if ar else "Attacking addresses:"] + ["- " + x for x in ips] + [""]
     miss = [x[1] for x in r["seen"] if x[0] == "no"]
     names = {"weblog": ("web server logs", "سجلات خادم الويب"), "auth": ("sign-in logs", "سجلات الدخول"), "files": ("website files", "ملفات الموقع"), "system": ("system settings", "إعدادات النظام"),
-             "root": ("parts that need administrator rights", "أجزاء تحتاج صلاحية المدير"), "proxy": ("the visitors' real addresses", "العناوين الحقيقية للزوار"), "time": ("some website files, which took too long to read", "بعض ملفات الموقع لأن قراءتها استغرقت وقتًا طويلًا")}
+             "root": ("parts that need administrator rights", "أجزاء تحتاج صلاحية المدير"), "proxy": ("the visitors' real addresses", "العناوين الحقيقية للزوار"), "time": ("some files, which were too many, too large or damaged", "بعض الملفات لأنها كثيرة أو كبيرة أو تالفة"), "config": ("configuration files, which stayed on your server because they hold passwords", "ملفات الإعدادات، وبقيت على خادمكم لأنها تحتوي كلمات مرور")}
     if miss:
         t += [("لم نتمكن من فحص: " if ar else "We could not check: ") + ("، " if ar else ", ").join(names[k][i] for k in miss) + ".", ""]
     t += ["يعتمد هذا التقرير على الأدلة المرسلة فقط، ولا يثبت أن الخادم سليم من غير ذلك." if ar else "This report rests only on the evidence that was sent. It does not prove that the server is otherwise clean.", "", "للتواصل:" if ar else "Contact:"]

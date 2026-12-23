@@ -2,21 +2,24 @@
 
 Only the findings are stored. The evidence itself is read once and dropped.
 """
-import asyncio, io, json, os, re, threading, zipfile, zlib
+import asyncio, json, re
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import Response
 
+from . import worker
 from .auth import S, need
-from .cert import owner_of, team
-from .hostcheck import FIX, VERDICT, Check, letter, say
+from .cert import team
+from .common import load_config
+from .hostcheck import FIX, VERDICT, letter, say
+from .mailcheck import warning as mail_warning
+from .names import owner_of
 
 api = APIRouter(prefix="/api")
 viewer, analyst = need("viewer"), need("analyst")
 HERE = Path(__file__).parent / "collect"
-LOCK = asyncio.Lock()
-ZIP = 150_000_000
+LOCK, MAIL = asyncio.Lock(), asyncio.Semaphore(2)
 TLP = ("clear", "green", "amber", "amber+strict", "red")
 
 
@@ -40,97 +43,95 @@ async def checks(_=Depends(viewer)):
     return [{**r, "ref": ref(r["id"])} for r in rows]
 
 
+async def known(names):
+    """{value: score} for what our intelligence calls malicious and nobody marked as a mistake."""
+    return {x["name"]: x["score"] for x in await S["db"].q("SELECT name,ioc_score(data,event_date) AS score FROM stix_objects o WHERE type='indicator' AND name=ANY(%s) AND ioc_score(data,event_date)>=30 "
+                                                           "AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.object_id=o.id AND v.verdict='false_positive')", (names,))} if names else {}
+
+
+async def org_id(v):
+    if not re.fullmatch(r"\d{0,9}", str(v or "")):
+        raise HTTPException(400, "That organisation is not in the register.")
+    org = int(v or 0) or None
+    if org and not await S["db"].q("SELECT 1 FROM orgs WHERE id=%s", (org,)):
+        raise HTTPException(400, "That organisation is not in the register.")
+    return org
+
+
 @api.post("/checks")
 async def run(request: Request, u=Depends(analyst)):
-    """Body: one line of JSON (name, org) and then the raw file. The file goes through a pipe to the reader and is never written to disk."""
+    """Body: one line of JSON (name, org) and then the raw file. The file goes straight to the worker and is never written to disk."""
     if LOCK.locked():
         raise HTTPException(429, "Another server is being checked. Try again when it is done.")
     db = S["db"]
     async with LOCK:
-        c, head, meta, size = Check(), b"", None, 0
-        held = work = None
-        r, w = os.pipe()
-        fail = []
-
-        def read():
-            try:
-                with os.fdopen(r, "rb", buffering=0) as f:
-                    c.read(f)
-                    while f.read(1 << 20):          # a tar can end before the stream does
-                        pass
-            except Exception as e:
-                fail.append(e)
-
-        def put(data):
-            data = memoryview(data)
-            while data:
-                data = data[os.write(w, data):]
-
+        body, head = request.stream(), b""
+        async for c in body:
+            head += c
+            if b"\n" in head or len(head) > 10_000:
+                break
+        line, _, first = head.partition(b"\n")
         try:
-            async for chunk in request.stream():
-                if meta is None:
-                    head += chunk
-                    if b"\n" not in head:
-                        if len(head) > 10_000:
-                            raise ValueError("bad request")
-                        continue
-                    line, chunk = head.split(b"\n", 1)
-                    if len(chunk) < 4:                # too short to tell what it is yet
-                        if (request.headers.get("content-length") or "0").isdigit() and len(head) < int(request.headers.get("content-length") or 0):
-                            continue
-                    meta = json.loads(line)
-                    if chunk[:4] == b"PK\x03\x04":
-                        held = io.BytesIO()
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if held is not None:
-                    held.write(chunk)
-                    if held.tell() > ZIP:
-                        raise ValueError("The zip is larger than 150 MB. Send the web logs separately as .gz.")
-                    continue
-                if work is None:
-                    work = threading.Thread(target=read, daemon=True); work.start()
-                try:
-                    await asyncio.to_thread(put, chunk)
-                except BrokenPipeError:
-                    break
-            if not size:
-                raise ValueError("The file is empty.")
-            if held is not None:
-                await asyncio.to_thread(c.read_zip, held)
-            os.close(w); w = None
-            if work:
-                await asyncio.to_thread(work.join)
-            if fail:
-                raise fail[0]
-            if not (c.lines or c.auth_lines or c.sections or c.count["scripts"]):
-                raise ValueError("It holds no web log, sign-in log, website file or report from our script.")
-        except (ValueError, EOFError, OSError, zlib.error, zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
+            meta = json.loads(line)
+            assert isinstance(meta, dict)
+        except (ValueError, AssertionError):
+            raise HTTPException(400, "bad request")
+        org, size = await org_id(meta.get("org")), 0
+
+        async def chunks():
+            nonlocal size
+            size = len(first)
+            yield first
+            async for c in body:
+                size += len(c)
+                yield c
+
+        async def answer(names):
+            return {"known": await known(names)}
+        try:
+            out = await worker.run("host", chunks(), answer)
+        except ValueError as e:
             raise HTTPException(400, f"Could not read this file. {e}")
-        except Exception as e:
-            if type(e).__module__ == "tarfile":
-                raise HTTPException(400, f"Could not read this file. {e}")
-            raise
-        finally:
-            if w is not None:
-                os.close(w)
-            if work is None:
-                os.close(r)
-        ips = list({*c.attack_ips, *c.fails, *c.peers, *(k[0] for k in c.accepted)})[:200_000]
-        known = {x["name"]: x["score"] for x in await db.q("SELECT name,ioc_score(data,event_date) AS score FROM stix_objects o WHERE type='indicator' AND name=ANY(%s) AND ioc_score(data,event_date)>=30 "
-                                                           "AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.object_id=o.id AND v.verdict='false_positive')", (ips,))} if ips else {}
-        out = await asyncio.to_thread(c.finish, known)
         name = re.sub(r"[\x00-\x1f]", "", str(meta.get("name") or "file"))[:200]
         out["file"], out["bytes"] = name, size
         # The same attacker on another server we checked is one campaign.
         top = [a["ip"] for a in out["attackers"] if a["did"]][:100]
-        org = int(meta.get("org") or 0) or None
-        if org and not await db.q("SELECT 1 FROM orgs WHERE id=%s", (org,)):
-            raise HTTPException(400, "That organisation is not in the register.")
         i = (await db.q("INSERT INTO incidents(name,org_id,by,data,attackers) VALUES (%s,%s,%s,%s::jsonb,%s) RETURNING id", (name, org, u["username"], json.dumps(out).replace("\\u0000", ""), top)))[0]["id"]
         await db.audit(u["username"], "checked a server", f"{ref(i)} {name}: {out['verdict']}, {len(out['findings'])} findings")
         return {"id": i}
+
+
+@api.post("/mail")
+async def check_mail(request: Request, u=Depends(analyst)):
+    """Body: the raw .eml or .msg file, or the pasted source of a message. Nothing of it is stored."""
+    db = S["db"]
+
+    async def chunks():
+        n = 0
+        async for c in request.stream():
+            n += len(c)
+            if n > 40_000_000:
+                raise HTTPException(413, "That email is over 40 MB.")
+            yield c
+
+    async def answer(names):
+        owned = {r["domain"]: r["name"] for r in await db.q("SELECT d.domain,o.name FROM org_domains d JOIN orgs o ON o.id=d.org_id WHERE o.active")}
+        try:
+            conf = load_config()
+        except OSError:
+            conf = {}
+        for d in await db.domains(conf):
+            owned.setdefault(d, "your own domain")
+        return {"owned": owned, "known": await known(names)}
+    async with MAIL:
+        try:
+            r = await worker.run("mail", chunks(), answer)
+        except ValueError as e:
+            raise HTTPException(400, f"Could not read this email. {e}")
+    who = await team(db)
+    r["text"] = {k: mail_warning(r, who, k) for k in ("ar", "en")}
+    await db.audit(u["username"], "checked an email", f"{r['verdict']}, {len(r['findings'])} findings")
+    return r
 
 
 async def one(i):
@@ -164,11 +165,11 @@ async def change(b: dict = Body(), u=Depends(analyst)):
         await db.q("DELETE FROM incidents WHERE id=%s", (i,))
         await db.audit(u["username"], "removed a server check", ref(i))
         return {"ok": True}
+    if r["status"] != "open" and any(k in b for k in ("org", "text_ar", "text_en", "tlp")):
+        raise HTTPException(400, "This was already reported. Set it back to Open to change it.")
     if "org" in b:
-        org = int(b["org"] or 0) or None
-        if org and not await db.q("SELECT 1 FROM orgs WHERE id=%s", (org,)):
-            raise HTTPException(400, "That organisation is not in the register.")
-        await db.q("UPDATE incidents SET org_id=%s WHERE id=%s", (org, i))
+        # The saved wording names the old organisation, so it goes too.
+        await db.q("UPDATE incidents SET org_id=%s,text_ar=NULL,text_en=NULL WHERE id=%s", (await org_id(b["org"]), i))
     if "tlp" in b:
         if b["tlp"] not in TLP:
             raise HTTPException(400, "unknown sharing level")
